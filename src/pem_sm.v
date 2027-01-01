@@ -112,7 +112,7 @@ module pem_sm (
   wire [4:0] delay     = dsfld & (5'h1F >> side_bits);
   wire [4:0] side_raw  = dsfld >> (3'd5 - side_bits);
   wire       side_en   = (side_count != 2'd0) && (side_opt ? side_raw[side_count] : 1'b1);
-  wire [15:0] side_val = {14'd0, side_raw[1:0]} & lowmask({3'd0, side_count});
+  wire [15:0] side_val = {13'd0, side_raw[2:0]} & lowmask({3'd0, side_count});
 
   wire [4:0] bitcnt = (f_b == 5'd0 || f_b > 5'd16) ? 5'd16 : f_b;
 
@@ -129,7 +129,8 @@ module pem_sm (
                                  : ((osr_src >> (5'd16 - bitcnt)) & lowmask(bitcnt));
   wire [15:0] osr_shifted = out_shr ? ((bitcnt == 5'd16) ? 16'd0 : (osr_src >> bitcnt))
                                     : ((bitcnt == 5'd16) ? 16'd0 : (osr_src << bitcnt));
-  wire [4:0]  osr_cnt_next = ((osr_cnt_src + bitcnt) > 5'd16) ? 5'd16 : (osr_cnt_src + bitcnt);
+  wire [5:0]  osr_sum      = {1'b0, osr_cnt_src} + {1'b0, bitcnt};
+  wire [4:0]  osr_cnt_next = (osr_sum > 6'd16) ? 5'd16 : osr_sum[4:0];
 
   // IN: source value and shifted ISR
   reg [15:0] in_src;

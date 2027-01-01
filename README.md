@@ -10,14 +10,16 @@ engine runs a short program with cycle-exact timing, so the same chip can speak
 UART, SPI, I2C, and protocols it was never designed for. A host loads programs
 over SPI.
 
-> Status: starter skeleton. 2 engines, core ISA, SPI host port, assembler,
-> UART TX and SPI controller examples passing in simulation.
+> Status: early. 2 engines, core ISA, SPI host port, assembler, a golden
+> model, UART TX and SPI controller examples, and a random differential test
+> against the model (it has found 3 bugs so far, see `docs/verification.md`).
 
 ## Quick start
 
 ```
-pip install -r test/requirements.txt       # cocotb; also needs Icarus Verilog
-cd test && make                            # RTL tests
+pip install -r test/requirements.txt pytest   # cocotb; also needs Icarus Verilog
+(cd tools && python3 -m pytest)                # model + assembler tests
+cd test && make                                # RTL tests, incl. random vs model
 python3 tools/pemasm.py examples/uart_tx.pem
 ```
 
@@ -49,6 +51,6 @@ python3 tools/pemasm.py examples/uart_tx.pem
 |---|---|
 | `src/` | RTL: `project.v` (top), `pem_sm.v` (engine), `pem_host_spi.v`, `pem_fifo.v` |
 | `test/` | cocotb tests and the SPI host driver |
-| `tools/` | `pemasm.py` assembler, `pemregs.py` register map |
+| `tools/` | `pemasm.py` assembler, `pemsim.py` golden model, `pemregs.py` register map |
 | `examples/` | protocol programs (`.pem`) |
 | `docs/` | architecture, ISA, plan, datasheet page |

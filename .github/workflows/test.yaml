@@ -23,6 +23,11 @@ jobs:
         shell: bash
         run: pip install -r test/requirements.txt
 
+      - name: Model and assembler unit tests
+        run: |
+          pip install pytest
+          cd tools && python -m pytest -q -p no:cacheprovider
+
       - name: Run tests
         run: |
           cd test

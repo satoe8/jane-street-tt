@@ -229,7 +229,7 @@ module tt_um_satoe8_pem #(
       for (i = 0; i < NUM_SM; i = i + 1) begin
         if (rd_sm == i) begin
           case (h_rd_addr[3:0])
-            4'h1: h_rd_data = rx_head[i];
+            4'h1: h_rd_data = rx_empty[i] ? 16'd0 : rx_head[i];   // empty FIFO reads 0
             4'h2: h_rd_data = r_clkdiv[i];
             4'h3: h_rd_data = r_execctrl[i];
             4'h4: h_rd_data = r_shiftctl[i];

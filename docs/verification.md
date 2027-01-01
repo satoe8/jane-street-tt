@@ -1,0 +1,35 @@
+# Verification (living document)
+
+This becomes the verification section of the write-up.
+
+## Layers
+
+| layer | what it checks | where |
+|---|---|---|
+| Golden model | a cycle-accurate Python model of the engines, FIFOs, IRQ flags, pin merge and open-drain pads, written from `docs/isa.md`, not from the RTL | `tools/pemsim.py` |
+| Model unit tests | the model and assembler run the example programs (UART TX, SPI loopback) and decode the result | `tools/test_pemsim.py` (pytest) |
+| Directed RTL tests | host port (ID, registers, imem bursts) and end-to-end protocol examples over the real SPI host port | `test/test.py` (cocotb) |
+| Random differential test | random programs + random configuration + random input pins + random host FIFO traffic; RTL and model compared on every clock: PC, X, Y, OSR, ISR, both counters, delay, divider, IRQ state, FIFO levels and heads, pin registers and pads | `test/test_random.py` (cocotb) |
+| Gate-level simulation | the same cocotb tests on the hardened netlist | GitHub `gl_test` job |
+| Planned | formal checks (SymbiYosys) on the FIFO and host port; two-engine random runs; protocol tests against independent reference models | |
+
+Reproduce a random run: `cd test && make TESTCASE=test_random_programs RANDOM_SEED=12 RANDOM_TRIALS=100 RANDOM_CYCLES=4000`.
+
+## Bugs found
+
+| # | found by | bug | fix |
+|---|---|---|---|
+| 1 | random differential test (seed 1, trial 2) | with 3 side-set pins, the RTL dropped the third side-set bit (`side_raw[1:0]` instead of `[2:0]`) | widen to 3 bits |
+| 2 | random differential test (seed 1, trial 4) | OUT from an empty OSR with 16 bits: the 5-bit counter sum 16 + 16 wrapped to 0, so the OSR looked full again | 6-bit sum, saturate at 16 |
+| 3 | random differential test (seed 12) | reading an empty RX FIFO returned uninitialised memory (X in simulation, garbage in silicon) instead of 0 as documented | read mux returns 0 when empty |
+
+## Coverage
+
+The model counts functional events during random runs (opcodes executed and
+stalled, autopull / autopush, FIFO traffic, jumps taken, wraps, side-set, PC
+written by OUT/MOV) and the test prints them. A 100 x 4000-cycle run (seed 11)
+saw every opcode execute and stall, and about 230 FIFO pops and 220 pushes.
+
+Known gaps to close: IRQ handshakes between two engines (only engine 0 runs in
+random tests), pin conflicts between engines, restart while running, and
+CLKDIV changes while running.
