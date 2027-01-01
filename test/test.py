@@ -5,7 +5,7 @@ import random
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, RisingEdge
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 
 from pem_host import PemHost, R
 
@@ -129,3 +129,108 @@ async def test_spi_ctrl_loopback(dut):
     got = await host.read_reg(R.sm_reg(0, R.SM_RXFIFO), n=len(data))
     assert [g & 0xFF for g in got] == data, f"SPI loopback got {got}, sent {data}"
     assert await host.read_reg(R.REG_STATUS) & 0x8, "RX FIFO should be empty after reading"
+
+
+# ---------------- UART RX ----------------
+from busmodels import I2cTarget, uart_frame_bits  # noqa: E402
+
+
+@cocotb.test()
+async def test_uart_rx_example(dut):
+    """UART RX example: three frames in, the middle one with a bad stop bit."""
+    host = await reset(dut)
+    RX = 4
+    clkdiv = 4
+    bit_clocks = 8 * clkdiv
+    dut.uio_in.value = 1 << RX
+    await host.load_program(
+        0, read_example("uart_rx.pem"), origin=0, clkdiv=clkdiv,
+        shift=R.shiftctrl(in_shr=True),
+        pin1=R.pinctrl1(in_base=RX, jmp_pin=RX),
+    )
+    await host.start(0b01)
+    frames = [(0x55, 1), (0xA3, 0), (random.getrandbits(8), 1), (random.getrandbits(8), 1)]
+    for byte, stop in frames:
+        for lvl in uart_frame_bits(byte, stop) + [1, 1]:
+            dut.uio_in.value = lvl << RX
+            await ClockCycles(dut.clk, bit_clocks)
+    await ClockCycles(dut.clk, 4 * bit_clocks)
+    got = await host.read_reg(R.sm_reg(0, R.SM_RXFIFO), n=3)
+    assert [g >> 8 for g in got] == [b for b, s in frames if s], f"got {[hex(g) for g in got]}"
+    assert (await host.read_reg(R.REG_IRQ)) & (1 << 4), "framing error flag not raised"
+    await host.write_reg(R.REG_IRQ, 1 << 4)
+    assert not (await host.read_reg(R.REG_IRQ)) & (1 << 4), "IRQ flag did not clear"
+
+
+# ---------------- I2C controller against a simulated target ----------------
+SDA, SCL = 2, 3
+
+
+async def i2c_bus(dut, target):
+    """Wired-AND open-drain bus with pull-ups, joining the chip and target."""
+    t_sda = t_scl = False
+    while True:
+        await FallingEdge(dut.clk)
+        out, oe = int(dut.uio_out.value), int(dut.uio_oe.value)
+        sda = int(not ((oe >> SDA & 1 and not out >> SDA & 1) or t_sda))
+        scl = int(not ((oe >> SCL & 1 and not out >> SCL & 1) or t_scl))
+        t_sda, t_scl = target.step(scl, sda)
+        sda = int(sda and not t_sda)
+        scl = int(scl and not t_scl)
+        dut.uio_in.value = (sda << SDA) | (scl << SCL)
+
+
+async def i2c_setup(dut, stretch=0):
+    host = await reset(dut)
+    target = I2cTarget(0x50, stretch=stretch)
+    dut.uio_in.value = (1 << SDA) | (1 << SCL)
+    cocotb.start_soon(i2c_bus(dut, target))
+    await host.write_reg(R.REG_OPENDRAIN, (1 << SDA) | (1 << SCL))
+    await host.load_program(
+        0, read_example("i2c_ctrl.pem"), origin=0, clkdiv=3,
+        pin0=R.pinctrl0(out_base=SDA, out_count=1, set_base=SDA, set_count=2),
+        pin1=R.pinctrl1(in_base=SDA, side_base=SCL),
+    )
+    await host.start(0b01)
+    return host, target
+
+
+async def i2c_transfer(dut, host, words):
+    results = []
+    for w in words:                      # one word at a time keeps the 4-deep FIFOs simple
+        await host.write_reg(R.sm_reg(0, R.SM_TXFIFO), w)
+        for _ in range(100):
+            await ClockCycles(dut.clk, 100)
+            if not (await host.read_reg(R.REG_STATUS)) & 0x8:   # RX not empty
+                break
+        results.append(R.i2c_result(await host.read_reg(R.sm_reg(0, R.SM_RXFIFO))))
+    return results
+
+
+@cocotb.test()
+async def test_i2c_write_read(dut):
+    """I2C example: write two bytes to a register, read them back with a repeated START."""
+    host, tgt = await i2c_setup(dut)
+    data = [random.getrandbits(8) for _ in range(2)]
+    res = await i2c_transfer(dut, host, [
+        R.i2c_cmd(0x50 << 1, start=True), R.i2c_cmd(0x20),
+        R.i2c_cmd(data[0]), R.i2c_cmd(data[1], stop=True)])
+    assert all(ack for _, ack in res), f"missing ACK: {res} {tgt.log}"
+    assert tgt.mem[0x20:0x22] == data
+    res = await i2c_transfer(dut, host, [
+        R.i2c_cmd(0x50 << 1, start=True), R.i2c_cmd(0x20),
+        R.i2c_cmd((0x50 << 1) | 1, start=True),
+        R.i2c_cmd(0xFF, ack_out=0), R.i2c_cmd(0xFF, ack_out=1, stop=True)])
+    assert [b for b, _ in res[3:]] == data, f"read back {res} log {tgt.log}"
+    assert tgt.log[-1] == "STOP"
+
+
+@cocotb.test()
+async def test_i2c_clock_stretch_and_nack(dut):
+    """I2C example: target stretches SCL after every ACK; wrong address is NACKed."""
+    host, tgt = await i2c_setup(dut, stretch=150)
+    res = await i2c_transfer(dut, host, [
+        R.i2c_cmd(0x50 << 1, start=True), R.i2c_cmd(0x05), R.i2c_cmd(0x5A, stop=True)])
+    assert all(ack for _, ack in res) and tgt.mem[5] == 0x5A, f"{res} {tgt.log}"
+    res = await i2c_transfer(dut, host, [R.i2c_cmd(0x23 << 1, start=True, stop=True)])
+    assert res == [(0x23 << 1, False)], res

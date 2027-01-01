@@ -11,8 +11,17 @@ UART, SPI, I2C, and protocols it was never designed for. A host loads programs
 over SPI.
 
 > Status: early. 2 engines, core ISA, SPI host port, assembler, a golden
-> model, UART TX and SPI controller examples, and a random differential test
-> against the model (it has found 3 bugs so far, see `docs/verification.md`).
+> model, a random differential test against the model (it has found 3 bugs so
+> far, see `docs/verification.md`), and working UART, SPI and I2C examples.
+
+## Protocol examples
+
+| program | what it does | tested against |
+|---|---|---|
+| `examples/uart_tx.pem` | UART transmit, 8N1 | UART decoder in the test |
+| `examples/uart_rx.pem` | UART receive, 8N1, framing-error flag on IRQ 4 | frames with good and bad stop bits |
+| `examples/spi_ctrl.pem` | SPI controller, mode 0, full duplex | MOSI-to-MISO loopback |
+| `examples/i2c_ctrl.pem` | I2C controller: START / repeated START / STOP, ACK and NACK, clock stretching, one command word per byte | simulated I2C register target (`tools/busmodels.py`) |
 
 ## Quick start
 

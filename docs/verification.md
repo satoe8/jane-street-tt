@@ -7,8 +7,9 @@ This becomes the verification section of the write-up.
 | layer | what it checks | where |
 |---|---|---|
 | Golden model | a cycle-accurate Python model of the engines, FIFOs, IRQ flags, pin merge and open-drain pads, written from `docs/isa.md`, not from the RTL | `tools/pemsim.py` |
-| Model unit tests | the model and assembler run the example programs (UART TX, SPI loopback) and decode the result | `tools/test_pemsim.py` (pytest) |
-| Directed RTL tests | host port (ID, registers, imem bursts) and end-to-end protocol examples over the real SPI host port | `test/test.py` (cocotb) |
+| Model unit tests | the model and assembler run every example program (UART TX / RX, SPI loopback, I2C against the target model) | `tools/test_pemsim.py` (pytest) |
+| Bus reference models | an I2C register target (ACK / NACK, repeated START, clock stretching) and UART frame helpers, sampled once per clock so the same code drives model tests and RTL tests | `tools/busmodels.py` |
+| Directed RTL tests | host port (ID, registers, imem bursts) and end-to-end protocol examples over the real SPI host port: UART TX and RX (with a framing error), SPI loopback, I2C write / read-back, clock stretching and NACK | `test/test.py` (cocotb) |
 | Random differential test | random programs + random configuration + random input pins + random host FIFO traffic; RTL and model compared on every clock: PC, X, Y, OSR, ISR, both counters, delay, divider, IRQ state, FIFO levels and heads, pin registers and pads | `test/test_random.py` (cocotb) |
 | Gate-level simulation | the same cocotb tests on the hardened netlist | GitHub `gl_test` job |
 | Planned | formal checks (SymbiYosys) on the FIFO and host port; two-engine random runs; protocol tests against independent reference models | |

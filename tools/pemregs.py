@@ -36,3 +36,13 @@ def pinctrl0(out_base=0, out_count=0, set_base=0, set_count=0):
 def pinctrl1(in_base=0, side_base=0, side_count=0, side_pindirs=False, jmp_pin=0, side_opt=False):
     return ((in_base & 15) | ((side_base & 15) << 4) | ((side_count & 3) << 8)
             | (int(side_pindirs) << 10) | ((jmp_pin & 15) << 11) | (int(side_opt) << 15))
+
+
+def i2c_cmd(byte, start=False, stop=False, ack_out=1):
+    """Command word for examples/i2c_ctrl.pem."""
+    return (int(start) << 15) | ((byte & 0xFF) << 7) | ((ack_out & 1) << 6) | (int(stop) << 5)
+
+
+def i2c_result(word):
+    """(byte, acked) from an i2c_ctrl.pem result word."""
+    return (word >> 1) & 0xFF, (word & 1) == 0

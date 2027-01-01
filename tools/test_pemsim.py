@@ -80,3 +80,80 @@ def test_assembler_rejects_bad_input():
         assemble(".side_set 1\n nop")         # side value required
     with pytest.raises(AsmError):
         assemble("jmp nowhere")
+
+
+# ---------------- UART RX and I2C on the model ----------------
+from busmodels import I2cTarget, uart_frame_bits  # noqa: E402
+
+SDA, SCL = 2, 3
+
+
+def test_uart_rx_model():
+    chip = PemChip()
+    load(chip, 0, "uart_rx.pem", clkdiv=1, shift=R.shiftctrl(in_shr=True),
+         pin1=R.pinctrl1(in_base=0, jmp_pin=0))
+    bits_per = 8
+    line = [1] * 20
+    for b, stop in ((0x55, 1), (0xA3, 0), (0x0F, 1)):     # middle frame has a bad stop bit
+        line += uart_frame_bits(b, stop) + [1] * 3
+    line += [1] * 40
+    wave = [lvl for lvl in line for _ in range(bits_per)]
+    for lvl in wave:
+        chip.step(lvl)
+    assert [w >> 8 for w in chip.rx[0].items] == [0x55, 0x0F]
+    assert chip.irq & (1 << 4)
+
+
+def run_i2c(chip, target, cycles):
+    for _ in range(cycles):
+        out, oe, _ = chip.pads()
+        t_sda, t_scl = target.cur
+        sda = int(not ((oe >> SDA & 1 and not out >> SDA & 1) or t_sda))
+        scl = int(not ((oe >> SCL & 1 and not out >> SCL & 1) or t_scl))
+        target.cur = target.step(scl, sda)
+        chip.step((sda << SDA) | (scl << SCL))
+
+
+def i2c_chip():
+    chip = PemChip()
+    load(chip, 0, "i2c_ctrl.pem", clkdiv=2,
+         pin0=R.pinctrl0(out_base=SDA, out_count=1, set_base=SDA, set_count=2),
+         pin1=R.pinctrl1(in_base=SDA, side_base=SCL))
+    chip.od_mask = (1 << SDA) | (1 << SCL)
+    return chip
+
+
+def i2c_transfer(chip, target, words):
+    """Push command words (draining results as we go), return results."""
+    results = []
+    for w in words:
+        chip.tx[0].push(w)
+        run_i2c(chip, target, 600)
+        while chip.rx[0].items:
+            results.append(R.i2c_result(chip.rx[0].pop()))
+    return results
+
+
+def test_i2c_write_then_read_model():
+    for stretch in (0, 25):
+        chip, tgt = i2c_chip(), I2cTarget(0x50, stretch=stretch)
+        tgt.cur = (False, False)
+        run_i2c(chip, tgt, 50)
+        res = i2c_transfer(chip, tgt, [
+            R.i2c_cmd(0x50 << 1, start=True), R.i2c_cmd(0x10),
+            R.i2c_cmd(0xDE), R.i2c_cmd(0xAD, stop=True)])
+        assert all(ack for _, ack in res), res
+        assert tgt.mem[0x10:0x12] == [0xDE, 0xAD]
+        res = i2c_transfer(chip, tgt, [
+            R.i2c_cmd(0x50 << 1, start=True), R.i2c_cmd(0x10),
+            R.i2c_cmd((0x50 << 1) | 1, start=True),
+            R.i2c_cmd(0xFF, ack_out=0), R.i2c_cmd(0xFF, ack_out=1, stop=True)])
+        assert [b for b, _ in res[3:]] == [0xDE, 0xAD], (res, tgt.log)
+        assert tgt.log[-1] == "STOP"
+
+
+def test_i2c_nack_model():
+    chip, tgt = i2c_chip(), I2cTarget(0x50)
+    tgt.cur = (False, False)
+    res = i2c_transfer(chip, tgt, [R.i2c_cmd(0x23 << 1, start=True, stop=True)])
+    assert res == [((0x23 << 1) , False)]
