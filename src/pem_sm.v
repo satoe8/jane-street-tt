@@ -1,0 +1,371 @@
+/*
+ * Copyright (c) 2027 Elliott Sato
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * pem_sm: one pin engine. It runs a 16-bit instruction stream from the shared
+ * instruction memory, one instruction per enabled tick, with cycle-exact
+ * delays and side-set. See docs/isa.md for the instruction set.
+ *
+ * Pin space is 16 pins (see docs/architecture.md). The engine does not own the
+ * pin registers: it emits per-cycle write masks and values, and the top level
+ * merges them.
+ */
+`default_nettype none
+
+module pem_sm (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        enable,
+    input  wire        restart,
+
+    // configuration (from registers)
+    input  wire [15:0] clkdiv,
+    input  wire [15:0] execctrl,
+    input  wire [15:0] shiftctrl,
+    input  wire [15:0] pinctrl0,
+    input  wire [15:0] pinctrl1,
+
+    // instruction fetch
+    output reg  [4:0]  pc,
+    input  wire [15:0] instr,
+
+    // pins
+    input  wire [15:0] pins_in,
+    output reg  [15:0] pin_out_mask,
+    output reg  [15:0] pin_out_val,
+    output reg  [15:0] pin_oe_mask,
+    output reg  [15:0] pin_oe_val,
+
+    // TX FIFO (host -> engine)
+    input  wire        tx_empty,
+    input  wire [15:0] tx_data,
+    output reg         tx_pop,
+
+    // RX FIFO (engine -> host)
+    input  wire        rx_full,
+    output reg         rx_push,
+    output reg  [15:0] rx_data,
+
+    // shared IRQ flags
+    input  wire [7:0]  irq_flags,
+    output reg  [7:0]  irq_set,
+    output reg  [7:0]  irq_clr
+);
+  // ---------------- configuration fields ----------------
+  wire [4:0] wrap_top    = execctrl[4:0];
+  wire [4:0] wrap_bottom = execctrl[9:5];
+  wire [4:0] entry_pc    = execctrl[14:10];   // PC after restart
+
+  wire       out_shr     = shiftctrl[0];
+  wire       in_shr      = shiftctrl[1];
+  wire       autopull    = shiftctrl[2];
+  wire       autopush    = shiftctrl[3];
+  wire [4:0] pull_thresh = (shiftctrl[7:4]  == 4'd0) ? 5'd16 : {1'b0, shiftctrl[7:4]};
+  wire [4:0] push_thresh = (shiftctrl[11:8] == 4'd0) ? 5'd16 : {1'b0, shiftctrl[11:8]};
+
+  wire [3:0] out_base    = pinctrl0[3:0];
+  wire [4:0] out_count   = pinctrl0[8:4];
+  wire [3:0] set_base    = pinctrl0[12:9];
+  wire [2:0] set_count   = pinctrl0[15:13];
+
+  wire [3:0] in_base     = pinctrl1[3:0];
+  wire [3:0] side_base   = pinctrl1[7:4];
+  wire [1:0] side_count  = pinctrl1[9:8];
+  wire       side_pindir = pinctrl1[10];
+  wire [3:0] jmp_pin     = pinctrl1[14:11];
+  wire       side_opt    = pinctrl1[15];
+
+  // ---------------- helpers ----------------
+  function [15:0] rotl16(input [15:0] v, input [3:0] s);
+    rotl16 = (v << s) | (v >> (5'd16 - {1'b0, s}));
+  endfunction
+  function [15:0] rotr16(input [15:0] v, input [3:0] s);
+    rotr16 = (v >> s) | (v << (5'd16 - {1'b0, s}));
+  endfunction
+  function [15:0] lowmask(input [4:0] n);  // n in 0..16
+    lowmask = (n >= 5'd16) ? 16'hFFFF : ((16'h1 << n) - 16'h1);
+  endfunction
+  function [15:0] bitrev16(input [15:0] v);
+    integer i;
+    for (i = 0; i < 16; i = i + 1) bitrev16[i] = v[15-i];
+  endfunction
+
+  // ---------------- state ----------------
+  reg [15:0] x, y, osr, isr;
+  reg [4:0]  osr_cnt, isr_cnt;   // bits shifted out of OSR / into ISR (0..16)
+  reg [4:0]  delay_cnt;
+  reg [15:0] div_cnt;
+  reg        irq_armed;          // IRQ WAIT: flag already raised, now waiting
+
+  wire [15:0] div_eff = (clkdiv == 16'd0) ? 16'd1 : clkdiv;
+  wire        tick    = enable && (div_cnt >= div_eff - 16'd1);
+
+  // ---------------- decode ----------------
+  wire [2:0] op     = instr[15:13];
+  wire [4:0] dsfld  = instr[12:8];
+  wire [7:0] arg    = instr[7:0];
+  wire [2:0] f_a    = arg[7:5];
+  wire [4:0] f_b    = arg[4:0];
+
+  // split the delay / side-set field
+  wire [2:0] side_bits = {1'b0, side_count} + {2'b0, side_opt};   // field bits used by side-set
+  wire [4:0] delay     = dsfld & (5'h1F >> side_bits);
+  wire [4:0] side_raw  = dsfld >> (3'd5 - side_bits);
+  wire       side_en   = (side_count != 2'd0) && (side_opt ? side_raw[side_count] : 1'b1);
+  wire [15:0] side_val = {14'd0, side_raw[1:0]} & lowmask({3'd0, side_count});
+
+  wire [4:0] bitcnt = (f_b == 5'd0 || f_b > 5'd16) ? 5'd16 : f_b;
+
+  wire [15:0] pins_rel = rotr16(pins_in, in_base);
+  wire        x_nz     = (x != 16'd0);
+  wire        y_nz     = (y != 16'd0);
+  wire        osre     = (osr_cnt >= pull_thresh);
+
+  // OUT: data source (autopull may refill OSR in the same cycle)
+  wire        need_pull   = (op == 3'b011) && autopull && osre;
+  wire [15:0] osr_src     = need_pull ? tx_data : osr;
+  wire [4:0]  osr_cnt_src = need_pull ? 5'd0 : osr_cnt;
+  wire [15:0] out_data = out_shr ? (osr_src & lowmask(bitcnt))
+                                 : ((osr_src >> (5'd16 - bitcnt)) & lowmask(bitcnt));
+  wire [15:0] osr_shifted = out_shr ? ((bitcnt == 5'd16) ? 16'd0 : (osr_src >> bitcnt))
+                                    : ((bitcnt == 5'd16) ? 16'd0 : (osr_src << bitcnt));
+  wire [4:0]  osr_cnt_next = ((osr_cnt_src + bitcnt) > 5'd16) ? 5'd16 : (osr_cnt_src + bitcnt);
+
+  // IN: source value and shifted ISR
+  reg [15:0] in_src;
+  always @(*) begin
+    case (f_a)
+      3'd0: in_src = pins_rel;
+      3'd1: in_src = x;
+      3'd2: in_src = y;
+      3'd6: in_src = isr;
+      3'd7: in_src = osr;
+      default: in_src = 16'd0;
+    endcase
+  end
+  wire [15:0] in_bits = in_src & lowmask(bitcnt);
+  wire [15:0] isr_shifted = in_shr
+      ? ((bitcnt == 5'd16) ? in_bits : ((isr >> bitcnt) | (in_bits << (5'd16 - bitcnt))))
+      : ((bitcnt == 5'd16) ? in_bits : ((isr << bitcnt) | in_bits));
+  wire [5:0]  isr_sum      = {1'b0, isr_cnt} + {1'b0, bitcnt};
+  wire [4:0]  isr_cnt_next = (isr_sum > 6'd16) ? 5'd16 : isr_sum[4:0];
+  wire        in_autopush  = (op == 3'b010) && autopush && (isr_sum >= {1'b0, push_thresh});
+
+  // MOV: source value with operation
+  reg [15:0] mov_src;
+  always @(*) begin
+    case (arg[2:0])
+      3'd0: mov_src = pins_rel;
+      3'd1: mov_src = x;
+      3'd2: mov_src = y;
+      3'd5: mov_src = tx_empty ? 16'hFFFF : 16'h0000;   // STATUS
+      3'd6: mov_src = isr;
+      3'd7: mov_src = osr;
+      default: mov_src = 16'd0;
+    endcase
+  end
+  wire [15:0] mov_val = (arg[4:3] == 2'd1) ? ~mov_src :
+                        (arg[4:3] == 2'd2) ? bitrev16(mov_src) : mov_src;
+
+  // WAIT condition
+  reg wait_ok;
+  always @(*) begin
+    case (arg[6:5])
+      2'd0: wait_ok = (pins_in[arg[3:0]] == arg[7]);
+      2'd1: wait_ok = (pins_rel[arg[3:0]] == arg[7]);
+      2'd2: wait_ok = (irq_flags[arg[2:0]] == arg[7]);
+      default: wait_ok = 1'b1;
+    endcase
+  end
+
+  // stall conditions (instruction does not complete this tick)
+  reg stall;
+  always @(*) begin
+    case (op)
+      3'b001: stall = !wait_ok;
+      3'b010: stall = in_autopush && rx_full;
+      3'b011: stall = need_pull && tx_empty;
+      3'b100: stall = arg[7] ? (arg[5] && tx_empty && !(arg[6] && !osre))                        // PULL block
+                             : (arg[5] && rx_full && !(arg[6] && (isr_cnt < push_thresh)));      // PUSH block
+      3'b110: stall = arg[5] && (!irq_armed || irq_flags[arg[2:0]]);   // IRQ WAIT
+      default: stall = 1'b0;
+    endcase
+  end
+
+  // JMP condition
+  reg jmp_ok;
+  always @(*) begin
+    case (f_a)
+      3'd0: jmp_ok = 1'b1;
+      3'd1: jmp_ok = !x_nz;
+      3'd2: jmp_ok = x_nz;
+      3'd3: jmp_ok = !y_nz;
+      3'd4: jmp_ok = y_nz;
+      3'd5: jmp_ok = (x != y);
+      3'd6: jmp_ok = pins_in[jmp_pin];
+      default: jmp_ok = !osre;
+    endcase
+  end
+
+  wire [4:0] pc_seq = (pc == wrap_top) ? wrap_bottom : (pc + 5'd1);
+  wire       issue  = tick && (delay_cnt == 5'd0);
+
+  // pin write helpers
+  wire [15:0] out_pin_mask = rotl16(lowmask(out_count), out_base);
+  wire [15:0] set_pin_mask = rotl16(lowmask({2'b0, set_count}), set_base);
+  wire [15:0] side_pin_mask = rotl16(lowmask({3'd0, side_count}), side_base);
+
+  // ---------------- next-state logic (combinational) ----------------
+  // FIFO handshakes, IRQ strobes and pin writes are combinational outputs so
+  // the FIFOs / pin registers update at the same clock edge as the engine.
+  reg [4:0]  n_pc, n_delay;
+  reg [15:0] n_x, n_y, n_osr, n_isr;
+  reg [4:0]  n_osr_cnt, n_isr_cnt;
+  reg        n_irq_armed;
+
+  always @(*) begin
+    n_pc = pc; n_delay = delay_cnt;
+    n_x = x; n_y = y; n_osr = osr; n_isr = isr;
+    n_osr_cnt = osr_cnt; n_isr_cnt = isr_cnt;
+    n_irq_armed = irq_armed;
+    tx_pop = 1'b0; rx_push = 1'b0; rx_data = isr;
+    irq_set = 8'd0; irq_clr = 8'd0;
+    pin_out_mask = 16'd0; pin_out_val = 16'd0;
+    pin_oe_mask  = 16'd0; pin_oe_val  = 16'd0;
+
+    if (tick && delay_cnt != 5'd0) n_delay = delay_cnt - 5'd1;
+
+    if (issue) begin
+      if (!stall) begin
+        n_pc        = pc_seq;
+        n_delay     = delay;
+        n_irq_armed = 1'b0;
+
+        case (op)
+          3'b000: begin // JMP
+            if (f_a == 3'd2) n_x = x - 16'd1;
+            if (f_a == 3'd4) n_y = y - 16'd1;
+            if (jmp_ok) n_pc = f_b;
+          end
+          3'b001: begin // WAIT (IRQ wait-for-1 clears the flag)
+            if (arg[6:5] == 2'd2 && arg[7]) irq_clr[arg[2:0]] = 1'b1;
+          end
+          3'b010: begin // IN
+            if (in_autopush) begin
+              rx_push   = 1'b1;
+              rx_data   = isr_shifted;
+              n_isr     = 16'd0;
+              n_isr_cnt = 5'd0;
+            end else begin
+              n_isr     = isr_shifted;
+              n_isr_cnt = isr_cnt_next;
+            end
+          end
+          3'b011: begin // OUT
+            if (need_pull) tx_pop = 1'b1;
+            n_osr     = osr_shifted;
+            n_osr_cnt = osr_cnt_next;
+            case (f_a)
+              3'd0: begin pin_out_mask = out_pin_mask; pin_out_val = rotl16(out_data, out_base); end
+              3'd1: n_x = out_data;
+              3'd2: n_y = out_data;
+              3'd4: begin pin_oe_mask = out_pin_mask; pin_oe_val = rotl16(out_data, out_base); end
+              3'd5: n_pc = out_data[4:0];
+              3'd6: begin n_isr = out_data; n_isr_cnt = bitcnt; end
+              default: ;
+            endcase
+          end
+          3'b100: begin // PUSH / PULL
+            if (arg[7]) begin // PULL
+              if (!(arg[6] && !osre)) begin
+                if (!tx_empty) begin
+                  tx_pop = 1'b1;
+                  n_osr  = tx_data;
+                end else begin
+                  n_osr  = x;       // non-blocking pull from an empty FIFO
+                end
+                n_osr_cnt = 5'd0;
+              end
+            end else begin    // PUSH
+              if (!(arg[6] && (isr_cnt < push_thresh))) begin
+                if (!rx_full) begin
+                  rx_push = 1'b1;
+                  rx_data = isr;
+                end
+                n_isr     = 16'd0;
+                n_isr_cnt = 5'd0;
+              end
+            end
+          end
+          3'b101: begin // MOV
+            case (f_a)
+              3'd0: begin pin_out_mask = out_pin_mask; pin_out_val = rotl16(mov_val, out_base); end
+              3'd1: n_x = mov_val;
+              3'd2: n_y = mov_val;
+              3'd5: n_pc = mov_val[4:0];
+              3'd6: begin n_isr = mov_val; n_isr_cnt = 5'd0; end
+              3'd7: begin n_osr = mov_val; n_osr_cnt = 5'd0; end
+              default: ;
+            endcase
+          end
+          3'b110: begin // IRQ
+            if (arg[6]) irq_clr[arg[2:0]] = 1'b1;
+            else if (!arg[5]) irq_set[arg[2:0]] = 1'b1;
+          end
+          default: begin // SET
+            case (f_a)
+              3'd0: begin pin_out_mask = set_pin_mask; pin_out_val = rotl16({11'd0, f_b}, set_base); end
+              3'd1: n_x = {11'd0, f_b};
+              3'd2: n_y = {11'd0, f_b};
+              3'd4: begin pin_oe_mask = set_pin_mask; pin_oe_val = rotl16({11'd0, f_b}, set_base); end
+              default: ;
+            endcase
+          end
+        endcase
+      end else if (op == 3'b110 && arg[5] && !irq_armed) begin
+        // IRQ WAIT: raise the flag once, then stall until someone clears it
+        irq_set[arg[2:0]] = 1'b1;
+        n_irq_armed = 1'b1;
+      end
+
+      // side-set is applied whenever the instruction is attempted, and it
+      // wins over OUT / SET / MOV on the pins it shares with them
+      if (side_en) begin
+        if (side_pindir) begin
+          pin_oe_mask = pin_oe_mask | side_pin_mask;
+          pin_oe_val  = (pin_oe_val & ~side_pin_mask) | (rotl16(side_val, side_base) & side_pin_mask);
+        end else begin
+          pin_out_mask = pin_out_mask | side_pin_mask;
+          pin_out_val  = (pin_out_val & ~side_pin_mask) | (rotl16(side_val, side_base) & side_pin_mask);
+        end
+      end
+    end
+  end
+
+  // ---------------- state registers ----------------
+  always @(posedge clk) begin
+    if (!rst_n || restart) begin
+      pc        <= entry_pc;
+      x         <= 16'd0;
+      y         <= 16'd0;
+      osr       <= 16'd0;
+      isr       <= 16'd0;
+      osr_cnt   <= 5'd16;   // OSR starts empty
+      isr_cnt   <= 5'd0;
+      delay_cnt <= 5'd0;
+      div_cnt   <= 16'd0;
+      irq_armed <= 1'b0;
+    end else if (enable) begin
+      div_cnt   <= tick ? 16'd0 : div_cnt + 16'd1;
+      pc        <= n_pc;
+      x         <= n_x;
+      y         <= n_y;
+      osr       <= n_osr;
+      isr       <= n_isr;
+      osr_cnt   <= n_osr_cnt;
+      isr_cnt   <= n_isr_cnt;
+      delay_cnt <= n_delay;
+      irq_armed <= n_irq_armed;
+    end
+  end
+endmodule
