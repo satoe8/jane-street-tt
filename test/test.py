@@ -260,3 +260,39 @@ async def test_pulse_measure(dut):
     dut.uio_in.value = 0
     await ClockCycles(dut.clk, 20)
     assert await host.read_reg(R.sm_reg(0, R.SM_RXFIFO)) == 0xFFFF
+
+
+# ---------------- CRC unit: SD-card commands with CRC-7 ----------------
+@cocotb.test()
+async def test_sd_cmd_crc7(dut):
+    """CRC example: SD commands CMD0 and CMD8 get their known CRC-7 bytes (0x95, 0x87)."""
+    host = await reset(dut)
+    SCK, MOSI = 0, 1
+    await host.load_program(
+        0, read_example("sd_cmd.pem"), origin=0, clkdiv=2,
+        pin0=R.pinctrl0(out_base=MOSI, out_count=1, set_base=SCK, set_count=2),
+        pin1=R.pinctrl1(side_base=SCK))
+    await host.write_reg(R.sm_reg(0, R.SM_CRCPOLY), 0x09)
+    await host.write_reg(R.sm_reg(0, R.SM_CRCCTRL), R.crcctrl(7, feed_out=True))
+    assert await host.read_reg(R.sm_reg(0, R.SM_CRCCTRL)) == R.crcctrl(7, feed_out=True)
+    await host.start(0b01)
+
+    bits = []
+
+    async def spi_sniffer():
+        prev = 0
+        while True:
+            await RisingEdge(dut.clk)
+            sck = int(dut.uio_out.value) >> SCK & 1
+            if sck and not prev:
+                bits.append(int(dut.uio_out.value) >> MOSI & 1)
+            prev = sck
+
+    cocotb.start_soon(spi_sniffer())
+    for cmd, crc_byte in (([0x40, 0, 0, 0, 0], 0x95), ([0x48, 0, 0, 0x01, 0xAA], 0x87)):
+        bits.clear()
+        await host.write_reg(R.sm_reg(0, R.SM_TXFIFO), *[b << 8 for b in cmd[:4]])
+        await host.write_reg(R.sm_reg(0, R.SM_TXFIFO), cmd[4] << 8)
+        await ClockCycles(dut.clk, 6 * 8 * 4 * 2 + 200)
+        got = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, 48, 8)]
+        assert got == cmd + [crc_byte], f"sent {[hex(b) for b in got]}"

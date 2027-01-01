@@ -24,9 +24,12 @@ module pem_sm (
     input  wire [15:0] shiftctrl,
     input  wire [15:0] pinctrl0,
     input  wire [15:0] pinctrl1,
+    input  wire [15:0] crcpoly,
+    input  wire [15:0] crcctrl,
 
     // instruction fetch
     output reg  [4:0]  pc,
+    output reg  [15:0] crc,
     input  wire [15:0] instr,
 
     // pins
@@ -89,6 +92,19 @@ module pem_sm (
     integer i;
     for (i = 0; i < 16; i = i + 1) bitrev16[i] = v[15-i];
   endfunction
+  // CRC / LFSR: one step of a w-bit MSB-first LFSR with input bit b
+  function [15:0] crc_step(input [15:0] c, input b, input [15:0] poly, input [4:0] w);
+    reg [15:0] m;
+    begin
+      m = lowmask(w);
+      crc_step = ((c << 1) & m) ^ ((b ^ c[w - 5'd1]) ? (poly & m) : 16'd0);
+    end
+  endfunction
+
+  // CRC configuration
+  wire [4:0] crc_w        = (crcctrl[4:0] == 5'd0 || crcctrl[4:0] > 5'd16) ? 5'd16 : crcctrl[4:0];
+  wire       crc_feed_out = crcctrl[5];   // bits leaving on OUT PINS
+  wire       crc_feed_in  = crcctrl[6];   // bits arriving on IN PINS
 
   // ---------------- state ----------------
   reg [15:0] x, y, osr, isr;
@@ -159,6 +175,7 @@ module pem_sm (
       3'd0: mov_src = pins_rel;
       3'd1: mov_src = x;
       3'd2: mov_src = y;
+      3'd4: mov_src = crc;                               // CRC
       3'd5: mov_src = tx_empty ? 16'hFFFF : 16'h0000;   // STATUS
       3'd6: mov_src = isr;
       3'd7: mov_src = osr;
@@ -224,12 +241,17 @@ module pem_sm (
   reg [15:0] n_x, n_y, n_osr, n_isr;
   reg [4:0]  n_osr_cnt, n_isr_cnt;
   reg        n_irq_armed;
+  reg [15:0] n_crc;
+  // the CRC sees one bit per OUT / IN PINS: the first bit to leave the OSR
+  // (the bit on out_base) or the bit read from in_base
+  wire        out_feed0 = out_shr ? out_data[0] : out_data[bitcnt - 5'd1];
 
   always @(*) begin
     n_pc = pc; n_delay = delay_cnt;
     n_x = x; n_y = y; n_osr = osr; n_isr = isr;
     n_osr_cnt = osr_cnt; n_isr_cnt = isr_cnt;
     n_irq_armed = irq_armed;
+    n_crc = crc;
     tx_pop = 1'b0; rx_push = 1'b0; rx_data = isr;
     irq_set = 8'd0; irq_clr = 8'd0;
     pin_out_mask = 16'd0; pin_out_val = 16'd0;
@@ -254,6 +276,7 @@ module pem_sm (
               irq_clr[arg[2:0]] = 1'b1;
           end
           3'b010: begin // IN
+            if (f_a == 3'd0 && crc_feed_in) n_crc = crc_step(crc, in_bits[0], crcpoly, crc_w);
             if (in_autopush) begin
               rx_push   = 1'b1;
               rx_data   = isr_shifted;
@@ -266,6 +289,7 @@ module pem_sm (
           end
           3'b011: begin // OUT
             if (need_pull) tx_pop = 1'b1;
+            if (f_a == 3'd0 && crc_feed_out) n_crc = crc_step(crc, out_feed0, crcpoly, crc_w);
             n_osr     = osr_shifted;
             n_osr_cnt = osr_cnt_next;
             case (f_a)
@@ -308,6 +332,7 @@ module pem_sm (
               3'd5: n_pc = mov_val[4:0];
               3'd6: begin n_isr = mov_val; n_isr_cnt = 5'd0; end
               3'd7: begin n_osr = mov_val; n_osr_cnt = 5'd0; end
+              3'd3: n_crc = mov_val & lowmask(crc_w);
               default: ;
             endcase
           end
@@ -360,6 +385,7 @@ module pem_sm (
       delay_cnt <= 5'd0;
       div_cnt   <= 16'd0;
       irq_armed <= 1'b0;
+      crc       <= 16'd0;
     end else if (enable) begin
       div_cnt   <= tick ? 16'd0 : div_cnt + 16'd1;
       pc        <= n_pc;
@@ -371,6 +397,7 @@ module pem_sm (
       isr_cnt   <= n_isr_cnt;
       delay_cnt <= n_delay;
       irq_armed <= n_irq_armed;
+      crc       <= n_crc;
     end
   end
 endmodule

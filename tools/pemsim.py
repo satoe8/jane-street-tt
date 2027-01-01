@@ -71,6 +71,8 @@ class SmConfig:
     shiftctrl: int = 0
     pinctrl0: int = 0
     pinctrl1: int = 0
+    crcpoly: int = 0
+    crcctrl: int = 0
 
     # decoded fields
     @property
@@ -111,6 +113,23 @@ class SmConfig:
     def jmp_pin(self): return (self.pinctrl1 >> 11) & 15
     @property
     def side_opt(self): return bool(self.pinctrl1 & (1 << 15))
+    @property
+    def crc_w(self):
+        w = self.crcctrl & 31
+        return 16 if (w == 0 or w > 16) else w
+    @property
+    def crc_feed_out(self): return bool(self.crcctrl & (1 << 5))
+    @property
+    def crc_feed_in(self): return bool(self.crcctrl & (1 << 6))
+
+
+def crc_update(crc, bits, poly, width):
+    """Feed bits (first bit first) into a width-bit MSB-first LFSR."""
+    m = lowmask(width)
+    for b in bits:
+        fb = b ^ ((crc >> (width - 1)) & 1)
+        crc = ((crc << 1) & m) ^ ((poly & m) if fb else 0)
+    return crc
 
 
 @dataclass
@@ -141,6 +160,7 @@ class PemEngine:
     delay: int = 0
     div_cnt: int = 0
     irq_armed: bool = False
+    crc: int = 0
     cov: Counter = field(default_factory=Counter)   # functional coverage
 
     def restart(self):
@@ -149,11 +169,12 @@ class PemEngine:
         self.osr_cnt, self.isr_cnt = 16, 0
         self.delay = self.div_cnt = 0
         self.irq_armed = False
+        self.crc = 0
 
     def state(self):
         return dict(pc=self.pc, x=self.x, y=self.y, osr=self.osr, isr=self.isr,
                     osr_cnt=self.osr_cnt, isr_cnt=self.isr_cnt, delay=self.delay,
-                    div_cnt=self.div_cnt, irq_armed=int(self.irq_armed))
+                    div_cnt=self.div_cnt, irq_armed=int(self.irq_armed), crc=self.crc)
 
     def step(self, instr, pins_in, irq_flags, tx, rx):
         """Advance one system clock. tx / rx are Fifo objects (read only here:
@@ -231,6 +252,8 @@ class PemEngine:
             else:
                 new_isr = bits if n == 16 else ((self.isr << n) | bits) & M16
             total = self.isr_cnt + n
+            if fa == 0 and c.crc_feed_in:
+                nxt["crc"] = crc_update(self.crc, [bits & 1], c.crcpoly, c.crc_w)   # pin in_base
             if c.autopush and total >= c.push_thresh:
                 if rx_full:
                     stall = True
@@ -255,6 +278,9 @@ class PemEngine:
                     data = (src >> (16 - n)) & lowmask(n)
                     rest = 0 if n == 16 else (src << n) & M16
                 nxt["osr"], nxt["osr_cnt"] = rest, min(cnt + n, 16)
+                if fa == 0 and c.crc_feed_out:
+                    first = data & 1 if c.out_shr else (data >> (n - 1)) & 1   # first bit out
+                    nxt["crc"] = crc_update(self.crc, [first], c.crcpoly, c.crc_w)
                 if fa == 0:
                     e.out_mask, e.out_val = out_mask_pins, rotl16(data, c.out_base)
                 elif fa == 1:
@@ -294,6 +320,7 @@ class PemEngine:
         elif op == 5:                                  # MOV
             srcs = dict(regs)
             srcs[3] = 0
+            srcs[4] = self.crc
             srcs[5] = M16 if tx_empty else 0
             v = srcs.get(arg & 7, 0)
             mop = (arg >> 3) & 3
@@ -313,6 +340,8 @@ class PemEngine:
                 nxt["isr"], nxt["isr_cnt"] = v, 0
             elif fa == 7:
                 nxt["osr"], nxt["osr_cnt"] = v, 0
+            elif fa == 3:
+                nxt["crc"] = v & lowmask(c.crc_w)
         elif op == 6:                                  # IRQ
             clear, wait, idx = bool(arg & 0x40), bool(arg & 0x20), arg & 7
             if wait and (not self.irq_armed or (irq_flags >> idx) & 1):
@@ -350,6 +379,8 @@ class PemEngine:
                 self.cov["pull from empty, non-blocking"] += 1
             if nxt["pc"] != self.wrap_next() and op != 0:
                 self.cov["pc written by OUT/MOV"] += 1
+            if "crc" in nxt and op in (2, 3):
+                self.cov["crc fed by " + ("IN" if op == 2 else "OUT")] += 1
             if self.pc == c.wrap_top and op != 0:
                 self.cov["wrap"] += 1
         if side_en:

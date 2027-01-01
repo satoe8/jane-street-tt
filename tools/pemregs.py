@@ -10,6 +10,7 @@ REG_OPENDRAIN, REG_PINS_IN, REG_PIN_OUT, REG_PIN_OE = 0x04, 0x05, 0x06, 0x07
 
 SM_TXFIFO, SM_RXFIFO, SM_CLKDIV, SM_EXECCTRL = 0x0, 0x1, 0x2, 0x3
 SM_SHIFTCTRL, SM_PINCTRL0, SM_PINCTRL1, SM_PC = 0x4, 0x5, 0x6, 0x7
+SM_CRCPOLY, SM_CRCCTRL, SM_CRC = 0x8, 0x9, 0xA
 
 PEM_ID = 0xE301
 
@@ -36,6 +37,10 @@ def pinctrl0(out_base=0, out_count=0, set_base=0, set_count=0):
 def pinctrl1(in_base=0, side_base=0, side_count=0, side_pindirs=False, jmp_pin=0, side_opt=False):
     return ((in_base & 15) | ((side_base & 15) << 4) | ((side_count & 3) << 8)
             | (int(side_pindirs) << 10) | ((jmp_pin & 15) << 11) | (int(side_opt) << 15))
+
+
+def crcctrl(width=16, feed_out=False, feed_in=False):
+    return (width & 31) | (int(feed_out) << 5) | (int(feed_in) << 6)
 
 
 def i2c_cmd(byte, start=False, stop=False, ack_out=1):

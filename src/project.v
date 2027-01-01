@@ -79,6 +79,9 @@ module tt_um_satoe8_pem #(
   wire [15:0] r_shiftctl [0:NUM_SM-1];
   wire [15:0] r_pinctrl0 [0:NUM_SM-1];
   wire [15:0] r_pinctrl1 [0:NUM_SM-1];
+  wire [15:0] r_crcpoly  [0:NUM_SM-1];
+  wire [15:0] r_crcctrl  [0:NUM_SM-1];
+  wire [15:0] sm_crc     [0:NUM_SM-1];
   reg  [NUM_SM-1:0] sm_restart;
 
   // engine wires
@@ -106,7 +109,7 @@ module tt_um_satoe8_pem #(
       wire wr_this = reg_wr && !wr_glb && (wr_sm == g);
       wire rd_this = !h_rd_imem && !rd_glb && (rd_sm == g);
 
-      reg [15:0] clkdiv, execctrl, shiftctl, pinctrl0, pinctrl1;
+      reg [15:0] clkdiv, execctrl, shiftctl, pinctrl0, pinctrl1, crcpoly, crcctrl;
       always @(posedge clk) begin
         if (!rstn) begin
           clkdiv   <= 16'd1;
@@ -114,6 +117,8 @@ module tt_um_satoe8_pem #(
           shiftctl <= 16'd0;
           pinctrl0 <= 16'd0;
           pinctrl1 <= 16'd0;
+          crcpoly  <= 16'd0;
+          crcctrl  <= 16'd0;
         end else if (wr_this) begin
           case (h_wr_addr[3:0])
             4'h2: clkdiv   <= h_wr_data;
@@ -121,6 +126,8 @@ module tt_um_satoe8_pem #(
             4'h4: shiftctl <= h_wr_data;
             4'h5: pinctrl0 <= h_wr_data;
             4'h6: pinctrl1 <= h_wr_data;
+            4'h8: crcpoly  <= h_wr_data;
+            4'h9: crcctrl  <= h_wr_data;
             default: ;
           endcase
         end
@@ -130,6 +137,8 @@ module tt_um_satoe8_pem #(
       assign r_shiftctl[g] = shiftctl;
       assign r_pinctrl0[g] = pinctrl0;
       assign r_pinctrl1[g] = pinctrl1;
+      assign r_crcpoly[g]  = crcpoly;
+      assign r_crcctrl[g]  = crcctrl;
 
       pem_fifo txf (
           .clk(clk), .rst_n(rstn), .flush(sm_restart[g]),
@@ -147,6 +156,7 @@ module tt_um_satoe8_pem #(
           .clk(clk), .rst_n(rstn), .enable(sm_enable[g]), .restart(sm_restart[g]),
           .clkdiv(r_clkdiv[g]), .execctrl(r_execctrl[g]), .shiftctrl(r_shiftctl[g]),
           .pinctrl0(r_pinctrl0[g]), .pinctrl1(r_pinctrl1[g]),
+          .crcpoly(r_crcpoly[g]), .crcctrl(r_crcctrl[g]), .crc(sm_crc[g]),
           .pc(sm_pc[g]), .instr(imem[sm_pc[g]]),
           .pins_in(pins_in),
           .pin_out_mask(sm_out_mask[g]), .pin_out_val(sm_out_val[g]),
@@ -236,6 +246,9 @@ module tt_um_satoe8_pem #(
             4'h5: h_rd_data = r_pinctrl0[i];
             4'h6: h_rd_data = r_pinctrl1[i];
             4'h7: h_rd_data = {11'd0, sm_pc[i]};
+            4'h8: h_rd_data = r_crcpoly[i];
+            4'h9: h_rd_data = r_crcctrl[i];
+            4'hA: h_rd_data = sm_crc[i];
             default: ;
           endcase
         end

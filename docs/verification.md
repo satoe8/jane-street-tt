@@ -24,6 +24,15 @@ Reproduce a random run: `cd test && make TESTCASE=test_random_programs RANDOM_SE
 | 2 | random differential test (seed 1, trial 4) | OUT from an empty OSR with 16 bits: the 5-bit counter sum 16 + 16 wrapped to 0, so the OSR looked full again | 6-bit sum, saturate at 16 |
 | 3 | random differential test (seed 12) | reading an empty RX FIFO returned uninitialised memory (X in simulation, garbage in silicon) instead of 0 as documented | read mux returns 0 when empty |
 
+## Design decisions the tools drove
+
+- **CRC takes one bit per instruction.** The first version fed every bit of a
+  multi-bit OUT / IN through the LFSR in one clock. Yosys showed it grew the
+  2-engine design from about 12.9K to 18.9K generic cells and the longest logic
+  path from roughly 80 to 204 levels, too deep for 60 MHz. Feeding one bit per
+  instruction (what a serial line needs) brought it back to 14.2K cells and 81
+  levels. The model and docs changed with it, and the random test re-checked it.
+
 ## Coverage
 
 The model counts functional events during random runs (opcodes executed and

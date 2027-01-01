@@ -222,3 +222,59 @@ def test_pulse_measure_model():
     assert len(got) == 3
     for g, w in zip(got, widths):
         assert abs(g - w) <= 2, (got, widths)
+
+
+# ---------------- CRC unit ----------------
+def crc_ref(data_bits, poly, width, init=0):
+    from pemsim import crc_update
+    return crc_update(init, data_bits, poly, width)
+
+
+def test_crc16_check_value_model():
+    """CRC-16/XMODEM of '123456789' is 0x31C3; the engine computes it while shifting out."""
+    from pemasm import assemble as asm
+    prog = asm("""
+    loop:
+        out pins, 1
+        jmp loop
+    """)
+    chip = PemChip()
+    chip.imem[:2] = prog.words
+    c = chip.sm[0].cfg
+    c.execctrl = R.execctrl(31, 0, 0)
+    c.shiftctrl = R.shiftctrl(autopull=True, pull_thresh=8)
+    c.pinctrl0 = R.pinctrl0(out_base=0, out_count=1)
+    c.crcpoly, c.crcctrl = 0x1021, R.crcctrl(16, feed_out=True)
+    chip.restart(0)
+    chip.sm[0].enabled = True
+    for ch in b"123456789":
+        chip.tx[0].push(ch << 8)
+        for _ in range(20):
+            chip.step(0)
+    assert chip.sm[0].crc == 0x31C3
+
+
+def sd_cmd_run(chip, cmd_bytes, step_fn):
+    queue = list(cmd_bytes)
+    bits, prev_sck = [], 0
+    for _ in range(6 * 8 * 4 + 100):
+        if queue and not chip.tx[0].full:      # the FIFO is 4 deep: feed as it drains
+            chip.tx[0].push(queue.pop(0) << 8)
+        step_fn()
+        sck, mosi = chip.pin_out & 1, (chip.pin_out >> 1) & 1
+        if sck and not prev_sck:
+            bits.append(mosi)
+        prev_sck = sck
+    return [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits) // 8 * 8, 8)]
+
+
+def test_sd_cmd_crc7_model():
+    chip = PemChip()
+    load(chip, 0, "sd_cmd.pem", clkdiv=1,
+         pin0=R.pinctrl0(out_base=1, out_count=1, set_base=0, set_count=2),
+         pin1=R.pinctrl1(side_base=0))
+    chip.sm[0].cfg.crcpoly, chip.sm[0].cfg.crcctrl = 0x09, R.crcctrl(7, feed_out=True)
+    out = sd_cmd_run(chip, [0x40, 0, 0, 0, 0], lambda: chip.step(0))
+    assert out[:6] == [0x40, 0, 0, 0, 0, 0x95], [hex(b) for b in out]
+    out = sd_cmd_run(chip, [0x48, 0, 0, 0x01, 0xAA], lambda: chip.step(0))
+    assert out[:6] == [0x48, 0, 0, 0x01, 0xAA, 0x87], [hex(b) for b in out]

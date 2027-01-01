@@ -88,6 +88,9 @@ Per engine n at base `0x10 * (n + 1)`:
 | +5 | PINCTRL0 | `[3:0]` out_base, `[8:4]` out_count, `[12:9]` set_base, `[15:13]` set_count |
 | +6 | PINCTRL1 | `[3:0]` in_base, `[7:4]` side_base, `[9:8]` side_count, `[10]` side_pindir, `[14:11]` jmp_pin, `[15]` side_opt |
 | +7 | PC | R: current PC |
+| +8 | CRCPOLY | CRC polynomial (leading term dropped) |
+| +9 | CRCCTRL | `[4:0]` width (0 = 16), `[5]` CRC sees OUT PINS, `[6]` CRC sees IN PINS |
+| +A | CRC | R: current CRC value |
 
 ## Open questions / to decide
 

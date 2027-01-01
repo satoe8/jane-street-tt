@@ -57,6 +57,8 @@ def random_config(rng, n_words):
         shiftctrl=rng.getrandbits(12),
         pinctrl0=rng.getrandbits(16),
         pinctrl1=rng.getrandbits(16),
+        crcpoly=rng.getrandbits(16),
+        crcctrl=rng.getrandbits(7),
     )
 
 
@@ -79,7 +81,7 @@ def rtl_state(top):
         osr=int(sm.osr.value), isr=int(sm.isr.value),
         osr_cnt=int(sm.osr_cnt.value), isr_cnt=int(sm.isr_cnt.value),
         delay=int(sm.delay_cnt.value), div_cnt=int(sm.div_cnt.value),
-        irq_armed=int(sm.irq_armed.value),
+        irq_armed=int(sm.irq_armed.value), crc=int(sm.crc.value),
     )
 
 
@@ -107,7 +109,8 @@ async def test_random_programs(dut):
         await host.write_imem(0, words)
         for name, off in (("clkdiv", R.SM_CLKDIV), ("execctrl", R.SM_EXECCTRL),
                           ("shiftctrl", R.SM_SHIFTCTRL), ("pinctrl0", R.SM_PINCTRL0),
-                          ("pinctrl1", R.SM_PINCTRL1)):
+                          ("pinctrl1", R.SM_PINCTRL1), ("crcpoly", R.SM_CRCPOLY),
+                          ("crcctrl", R.SM_CRCCTRL)):
             await host.write_reg(R.sm_reg(0, off), cfg[name])
         await host.write_reg(R.REG_OPENDRAIN, od)
         await host.write_reg(R.REG_CTRL, 0x0100)     # restart again with the new entry PC
@@ -121,6 +124,7 @@ async def test_random_programs(dut):
         c = chip.sm[0].cfg
         c.clkdiv, c.execctrl, c.shiftctrl = cfg["clkdiv"], cfg["execctrl"], cfg["shiftctrl"]
         c.pinctrl0, c.pinctrl1 = cfg["pinctrl0"], cfg["pinctrl1"]
+        c.crcpoly, c.crcctrl = cfg["crcpoly"], cfg["crcctrl"]
         chip.restart(0)
         chip.od_mask = od
         for w in tx_words:
