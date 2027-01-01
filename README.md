@@ -21,6 +21,7 @@ over SPI.
 | `examples/uart_tx.pem` | UART transmit, 8N1 | UART decoder in the test |
 | `examples/uart_rx.pem` | UART receive, 8N1, framing-error flag on IRQ 4 | frames with good and bad stop bits |
 | `examples/spi_ctrl.pem` | SPI controller, mode 0, full duplex | MOSI-to-MISO loopback |
+| `examples/pulse_measure.pem` | measures high pulses in clock ticks with the timed WAIT (pulse width, IR, auto-baud building block) | random pulse widths, and a pulse that never ends |
 | `examples/i2c_ctrl.pem` | I2C controller: START / repeated START / STOP, ACK and NACK, clock stretching, one command word per byte | simulated I2C register target (`tools/busmodels.py`) |
 
 ## Quick start

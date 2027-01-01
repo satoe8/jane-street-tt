@@ -214,10 +214,15 @@ class PemEngine:
                 ok = ((pins_rel >> (idx & 15)) & 1) == pol
             elif src == 2:
                 ok = ((irq_flags >> (idx & 7)) & 1) == pol
-            else:
-                ok = True
-            stall = not ok
-            if ok and src == 2 and pol:
+            elif idx & 16:                             # timed wait on an IRQ flag
+                ok = ((irq_flags >> (idx & 7)) & 1) == pol
+            else:                                      # timed wait on a pin
+                ok = ((pins_rel >> (idx & 15)) & 1) == pol
+            timed = src == 3
+            stall = not ok and not (timed and self.y == 0)
+            if stall and timed:
+                self.y = (self.y - 1) & M16            # one tick less left
+            if ok and pol and (src == 2 or (timed and idx & 16)):
                 e.irq_clr |= 1 << (idx & 7)
         elif op == 2:                                  # IN
             bits = src_val(fa, regs) & lowmask(n)
@@ -339,6 +344,8 @@ class PemEngine:
                 self.cov["rx push (" + ("autopush" if op == 2 else "push") + ")"] += 1
             if op == 0 and nxt["pc"] == fb:
                 self.cov["jmp taken"] += 1
+            if op == 1 and (arg >> 5) & 3 == 3:
+                self.cov["timed wait " + ("timed out" if self.y == 0 and "y" not in nxt else "matched")] += 1
             if op == 4 and not e.tx_pop and not e.rx_push and "osr" in nxt:
                 self.cov["pull from empty, non-blocking"] += 1
             if nxt["pc"] != self.wrap_next() and op != 0:

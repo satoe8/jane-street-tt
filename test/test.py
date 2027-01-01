@@ -234,3 +234,29 @@ async def test_i2c_clock_stretch_and_nack(dut):
     assert all(ack for _, ack in res) and tgt.mem[5] == 0x5A, f"{res} {tgt.log}"
     res = await i2c_transfer(dut, host, [R.i2c_cmd(0x23 << 1, start=True, stop=True)])
     assert res == [(0x23 << 1, False)], res
+
+
+# ---------------- timed WAIT: pulse-width meter ----------------
+@cocotb.test()
+async def test_pulse_measure(dut):
+    """Timed WAIT example: measure high pulses of random widths, in clock ticks."""
+    host = await reset(dut)
+    IN = 5
+    await host.load_program(0, read_example("pulse_measure.pem"), origin=0, clkdiv=1,
+                            pin1=R.pinctrl1(in_base=IN))
+    await host.start(0b01)
+    widths = [random.randrange(3, 400) for _ in range(4)]
+    for w in widths:
+        dut.uio_in.value = 1 << IN
+        await ClockCycles(dut.clk, w)
+        dut.uio_in.value = 0
+        await ClockCycles(dut.clk, 20)
+    got = await host.read_reg(R.sm_reg(0, R.SM_RXFIFO), n=4)
+    for g, w in zip(got, widths):
+        assert abs(g - w) <= 2, f"measured {got}, drove {widths}"
+    # a pulse that never ends: the meter gives up at 65535 ticks
+    dut.uio_in.value = 1 << IN
+    await ClockCycles(dut.clk, 66000)
+    dut.uio_in.value = 0
+    await ClockCycles(dut.clk, 20)
+    assert await host.read_reg(R.sm_reg(0, R.SM_RXFIFO)) == 0xFFFF

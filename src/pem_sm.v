@@ -175,7 +175,8 @@ module pem_sm (
       2'd0: wait_ok = (pins_in[arg[3:0]] == arg[7]);
       2'd1: wait_ok = (pins_rel[arg[3:0]] == arg[7]);
       2'd2: wait_ok = (irq_flags[arg[2:0]] == arg[7]);
-      default: wait_ok = 1'b1;
+      // timed wait: pin (arg[4] = 0) or IRQ flag (arg[4] = 1), counting Y down
+      default: wait_ok = arg[4] ? (irq_flags[arg[2:0]] == arg[7]) : (pins_rel[arg[3:0]] == arg[7]);
     endcase
   end
 
@@ -183,7 +184,7 @@ module pem_sm (
   reg stall;
   always @(*) begin
     case (op)
-      3'b001: stall = !wait_ok;
+      3'b001: stall = !wait_ok && !(arg[6:5] == 2'd3 && !y_nz);   // timed wait gives up at Y = 0
       3'b010: stall = in_autopush && rx_full;
       3'b011: stall = need_pull && tx_empty;
       3'b100: stall = arg[7] ? (arg[5] && tx_empty && !(arg[6] && !osre))                        // PULL block
@@ -248,8 +249,9 @@ module pem_sm (
             if (f_a == 3'd4) n_y = y - 16'd1;
             if (jmp_ok) n_pc = f_b;
           end
-          3'b001: begin // WAIT (IRQ wait-for-1 clears the flag)
-            if (arg[6:5] == 2'd2 && arg[7]) irq_clr[arg[2:0]] = 1'b1;
+          3'b001: begin // WAIT (IRQ wait-for-1 clears the flag when it matched)
+            if (wait_ok && arg[7] && (arg[6:5] == 2'd2 || (arg[6:5] == 2'd3 && arg[4])))
+              irq_clr[arg[2:0]] = 1'b1;
           end
           3'b010: begin // IN
             if (in_autopush) begin
@@ -323,6 +325,8 @@ module pem_sm (
             endcase
           end
         endcase
+      end else if (op == 3'b001 && arg[6:5] == 2'd3) begin
+        n_y = y - 16'd1;          // timed wait: one tick less left
       end else if (op == 3'b110 && arg[5] && !irq_armed) begin
         // IRQ WAIT: raise the flag once, then stall until someone clears it
         irq_set[arg[2:0]] = 1'b1;

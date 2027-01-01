@@ -153,9 +153,15 @@ def assemble(text):
             op = OP["wait"]
             toks = " ".join(args).replace(",", " ").split()
             pol, src, idx = _num(toks[0], line_no), toks[1], _num(toks[2], line_no)
+            timed = len(toks) > 3 and toks[3] == "timeout"
             if src not in WAIT_SRC:
                 raise AsmError(f"line {line_no}: bad wait source '{src}'")
-            arg8 = (pol << 7) | (WAIT_SRC[src] << 5) | (idx & 0x1F)
+            if timed:
+                if src not in ("pin", "irq"):
+                    raise AsmError(f"line {line_no}: 'timeout' works with pin or irq")
+                arg8 = (pol << 7) | (3 << 5) | (16 if src == "irq" else 0) | (idx & 15)
+            else:
+                arg8 = (pol << 7) | (WAIT_SRC[src] << 5) | (idx & 0x1F)
         elif mnem in ("in", "out"):
             op = OP[mnem]
             table = IN_SRC if mnem == "in" else OUT_DST

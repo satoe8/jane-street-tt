@@ -31,6 +31,9 @@ stalled, autopull / autopush, FIFO traffic, jumps taken, wraps, side-set, PC
 written by OUT/MOV) and the test prints them. A 100 x 4000-cycle run (seed 11)
 saw every opcode execute and stall, and about 230 FIFO pops and 220 pushes.
 
+The random generator pairs half of the timed waits with a fresh Y budget, so
+both outcomes (matched and timed out) show up hundreds of times per run.
+
 Known gaps to close: IRQ handshakes between two engines (only engine 0 runs in
 random tests), pin conflicts between engines, restart while running, and
 CLKDIV changes while running.

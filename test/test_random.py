@@ -33,12 +33,14 @@ def random_instr(rng, n_words):
     if op == 0:
         arg = (rng.randrange(8) << 5) | rng.randrange(n_words)
     elif op == 1:
-        src = rng.choice([0, 1, 1, 2])
-        arg = (rng.getrandbits(1) << 7) | (src << 5) | rng.randrange(16 if src < 2 else 8)
+        src = rng.choice([0, 1, 1, 2, 3, 3])
+        arg = (rng.getrandbits(1) << 7) | (src << 5) | rng.randrange({0: 16, 1: 16, 2: 8, 3: 32}[src])
     elif op in (2, 3):
         arg = (rng.randrange(8) << 5) | rng.choice([1, 1, 2, 4, 8, 0, rng.randrange(32)])
     elif op == 4:
         arg = rng.getrandbits(3) << 5
+    elif op == 7 and rng.random() < 0.4:
+        arg = (2 << 5) | rng.randrange(1, 32)          # set y, n: feeds loops and timed waits
     elif op == 6:
         arg = rng.choice([0x00, 0x00, 0x40, 0x40, 0x20]) | rng.randrange(8)
     else:
@@ -93,6 +95,9 @@ async def test_random_programs(dut):
     for trial in range(TRIALS):
         n_words = rng.randrange(2, 33)
         words = [random_instr(rng, n_words) for _ in range(32)]   # fill all of imem
+        for i in range(1, 32):     # give half the timed waits a fresh Y budget
+            if words[i] >> 13 == 1 and (words[i] >> 5) & 3 == 3 and rng.random() < 0.5:
+                words[i - 1] = (7 << 13) | (2 << 5) | rng.randrange(1, 32)
         cfg = random_config(rng, n_words)
         od = rng.choice([0, 0, rng.getrandbits(16)])
         tx_words = [rng.getrandbits(16) for _ in range(rng.randrange(5))]

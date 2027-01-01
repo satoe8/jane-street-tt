@@ -157,3 +157,68 @@ def test_i2c_nack_model():
     tgt.cur = (False, False)
     res = i2c_transfer(chip, tgt, [R.i2c_cmd(0x23 << 1, start=True, stop=True)])
     assert res == [((0x23 << 1) , False)]
+
+
+# ---------------- timed WAIT ----------------
+def test_timed_wait_semantics():
+    from pemasm import assemble as asm
+    chip = PemChip()
+    prog = asm("""
+        set y, 10
+        wait 1 pin 0 timeout     ; pin stays low: gives up with Y = 0
+        mov isr, y
+        push
+        set y, 20
+        wait 1 pin 0 timeout     ; pin goes high after a few ticks: Y > 0
+        mov isr, y
+        push
+    end:
+        jmp end
+    """)
+    chip.imem[:len(prog.words)] = prog.words
+    chip.sm[0].cfg.execctrl = R.execctrl(31, 0, 0)
+    chip.restart(0)
+    chip.sm[0].enabled = True
+    for cyc in range(60):
+        chip.step(1 if cyc >= 20 else 0)
+    first, second = chip.rx[0].items
+    assert first == 0
+    assert 0 < second < 20
+
+
+def test_timed_wait_irq():
+    from pemasm import assemble as asm
+    prog = asm("""
+        set y, 31
+        wait 1 irq 2 timeout
+        mov isr, y
+        push
+    end:
+        jmp end
+    """)
+    chip = PemChip()
+    chip.imem[:len(prog.words)] = prog.words
+    chip.sm[0].cfg.execctrl = R.execctrl(31, 0, 0)
+    chip.restart(0)
+    chip.sm[0].enabled = True
+    for cyc in range(40):
+        if cyc == 10:
+            chip.irq |= 1 << 2          # another engine raises flag 2
+        chip.step(0)
+    assert 0 < chip.rx[0].items[0] < 31
+    assert not chip.irq & (1 << 2)      # a matched wait-for-1 clears the flag
+
+
+def test_pulse_measure_model():
+    chip = PemChip()
+    load(chip, 0, "pulse_measure.pem", clkdiv=1, pin1=R.pinctrl1(in_base=0))
+    widths = [5, 37, 200]
+    wave = [0] * 10
+    for w in widths:
+        wave += [1] * w + [0] * 15
+    for lvl in wave:
+        chip.step(lvl)
+    got = chip.rx[0].items
+    assert len(got) == 3
+    for g, w in zip(got, widths):
+        assert abs(g - w) <= 2, (got, widths)

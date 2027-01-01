@@ -1,4 +1,4 @@
-# PEM instruction set (v0.1, draft)
+# PEM instruction set (v0.2, draft)
 
 Each pin engine runs 16-bit instructions from a shared 32-word instruction
 memory. One instruction issues per engine tick (the tick rate is set by
@@ -43,8 +43,17 @@ after the instruction completes (not while it stalls).
 (OSR not yet empty).
 
 **WAIT sources:** 0 `gpio` (absolute input pin 0..15), 1 `pin` (relative to
-`in_base`), 2 `irq` (flag 0..7; waiting for 1 clears the flag). Source 3 is
-reserved for the timeout form (planned, see below).
+`in_base`), 2 `irq` (flag 0..7; waiting for 1 clears the flag), 3 timed wait.
+
+**Timed WAIT** (source 3): `wait pol pin n timeout` or `wait pol irq n timeout`.
+`arg[4]` selects the IRQ form, `arg[3:0]` the pin (relative to `in_base`) or
+`arg[2:0]` the flag. Every tick the condition is false, Y counts down by one;
+when Y reaches 0 the engine gives up and moves on. So afterwards `jmp !y`
+tells a timeout from a match (preload Y with at least 1), and with Y preloaded
+to 65535, `mov x, !y` is the number of ticks spent waiting. One instruction
+covers bus timeouts and clock-stretch limits (I2C, SMBus), pulse-width
+measurement (IR remotes, 1-Wire, DHT sensors, PWM capture) and auto-baud.
+See `examples/pulse_measure.pem`.
 
 **IN sources:** 0 pins (from `in_base`), 1 X, 2 Y, 3 null, 6 ISR, 7 OSR.
 **OUT destinations:** 0 pins, 1 X, 2 Y, 3 null, 4 pindirs, 5 PC, 6 ISR.
@@ -74,11 +83,7 @@ each and optional autopull / autopush at a threshold (1..16 bits).
 These are the features meant to make PEM stand out on protocols it wasn't
 designed for. Encodings are reserved now so the assembler and ISS stay stable.
 
-1. **Timed WAIT / pulse capture** (WAIT source 3 and IN source 4): wait for a
-   pin level with a timeout counted in Y, falling through with a flag; capture
-   the number of ticks since the last edge into the ISR. Covers clock
-   stretching, bus timeouts, auto-baud, 1-Wire, IR remotes and DHT-style
-   pulse-width protocols.
+1. **Timed WAIT**: done (see above). IN source 4 stays reserved.
 2. **CRC / LFSR unit** (MOV source 4, OUT destination 7): a per-engine 16-bit
    LFSR with a programmable polynomial that sees every bit shifted by IN / OUT.
    Covers CRC-5/16 (USB), CRC-15 (CAN), CRC-7 (SD), CRC-8 (1-Wire), PRBS and
