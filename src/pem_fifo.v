@@ -35,6 +35,15 @@ module pem_fifo #(
   wire do_push = push && (!full || pop);
   wire do_pop  = pop && !empty;
 
+  integer k;
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      for (k = 0; k < DEPTH; k = k + 1) mem[k] <= {WIDTH{1'b0}};
+    end else if (do_push && !flush) begin
+      mem[wr_ptr] <= din;
+    end
+  end
+
   always @(posedge clk) begin
     if (!rst_n || flush) begin
       rd_ptr <= 0;
@@ -42,7 +51,6 @@ module pem_fifo #(
       count  <= 0;
     end else begin
       if (do_push) begin
-        mem[wr_ptr] <= din;
         wr_ptr <= wr_ptr + 1'b1;
       end
       if (do_pop) rd_ptr <= rd_ptr + 1'b1;

@@ -43,7 +43,13 @@ VERILOG_SOURCES += $(PWD)/tb.v
 TOPLEVEL = tb
 
 # List test modules to run, separated by commas and without the .py suffix:
+ifneq ($(GATES),yes)
 COCOTB_TEST_MODULES = test,test_random
+else
+# the random test compares internal registers with the model, which only
+# exist by name in RTL; gate-level runs use the pin-level tests
+COCOTB_TEST_MODULES = test
+endif
 
 # include cocotb's make rules to take care of the simulator setup
 export PYTHONPATH := $(PWD)/../tools:$(PYTHONPATH)

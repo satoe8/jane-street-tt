@@ -41,8 +41,13 @@ module tt_um_satoe8_pem #(
   // ---------------- engine pin inputs (synchronised) ----------------
   reg [12:0] pin_sync1, pin_sync2;
   always @(posedge clk) begin
-    pin_sync1 <= {ui_in[7:3], uio_in};
-    pin_sync2 <= pin_sync1;
+    if (!rstn) begin
+      pin_sync1 <= 13'd0;
+      pin_sync2 <= 13'd0;
+    end else begin
+      pin_sync1 <= {ui_in[7:3], uio_in};
+      pin_sync2 <= pin_sync1;
+    end
   end
   wire [15:0] pins_in = {3'b000, pin_sync2};
 
@@ -62,9 +67,17 @@ module tt_um_satoe8_pem #(
   wire reg_wr = h_wr_en && !h_wr_imem;
 
   // ---------------- instruction memory (32 x 16, flops for now) ----------------
+  // Reset to 0 so no flop is ever unknown: silicon flops power up random, and
+  // gate-level simulation showed unknown instruction bits leaking into the pin
+  // logic of a disabled engine.
   reg [15:0] imem [0:31];
+  integer k;
   always @(posedge clk) begin
-    if (h_wr_en && h_wr_imem) imem[h_wr_addr[4:0]] <= h_wr_data;
+    if (!rstn) begin
+      for (k = 0; k < 32; k = k + 1) imem[k] <= 16'd0;
+    end else if (h_wr_en && h_wr_imem) begin
+      imem[h_wr_addr[4:0]] <= h_wr_data;
+    end
   end
 
   // ---------------- global registers ----------------
