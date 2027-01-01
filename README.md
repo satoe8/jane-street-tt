@@ -51,7 +51,7 @@ python3 tools/pemasm.py examples/uart_tx.pem
    - formal checks on FIFOs and the host port
    - gate-level simulation of the hardened netlist
    - coverage, and the bugs each method found
-8. **Physical design**: utilisation, timing at 50 MHz, precheck.
+8. **Physical design**: utilisation, timing at 40 MHz for now (goal: the board's 60 MHz), precheck.
 9. **Using the chip on the demo board**: pin map, host protocol, bring-up steps.
 10. **Limitations and future work**.
 11. **Use of AI tools**: what was AI-assisted and how it was checked.
