@@ -50,6 +50,11 @@ Reproduce a random run: `cd test && make TESTCASE=test_random_programs RANDOM_SE
   hold violations at the fast corner. Listing all corners in `PNR_CORNERS`
   stops this LibreLane version with STA-0103. So the design targets 40 MHz
   (25 ns), which it meets with room to spare, and 60 MHz stays an open item.
+- **Hold margin 0.3 ns.** The build with the one-hot fetch met setup at 40 MHz
+  (44.8 MHz worst case) but ended with 9 hold violations at the fast corner:
+  hold buffers are placed before routing, from estimated wires. The hold slack
+  margins in `src/config.json` went from 0.1 / 0.05 ns to 0.3 / 0.15 ns, as the
+  Tiny Tapeout template suggests for hold violations.
 
 ## Coverage
 
