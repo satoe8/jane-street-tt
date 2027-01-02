@@ -50,6 +50,18 @@ Reproduce a random run: `cd test && make TESTCASE=test_random_programs RANDOM_SE
   hold violations at the fast corner. Listing all corners in `PNR_CORNERS`
   stops this LibreLane version with STA-0103. So the design targets 40 MHz
   (25 ns), which it meets with room to spare, and 60 MHz stays an open item.
+- **Registered links between engines.** The first chaining builds dropped the
+  slow-corner result at 40 MHz from 44.8 MHz to 33.4 and 31.8 MHz, and the
+  pre-layout estimate from 136 to 117 MHz. Chaining had added paths that
+  started in one engine's decode (its push, its trigger) and ended in flops
+  next to another engine (the next TX FIFO, the trigger latch), combined there
+  with that engine's own late signals. Now the push and the trigger are
+  registered on the way out (a one-clock link for data, a trigger flop), so
+  every signal between engines starts at a flop. Triggers keep their one-clock
+  latency (the receiver reads its latch OR the sender's trigger flop); chained
+  data lands one clock later, with the word in flight counted toward the FIFO's
+  4 words. The model and the random test follow, and the random test also
+  compares the link register and trigger flops every clock.
 - **Hold margin 0.3 ns.** The build with the one-hot fetch met setup at 40 MHz
   (44.8 MHz worst case) but ended with 9 hold violations at the fast corner:
   hold buffers are placed before routing, from estimated wires. The hold slack

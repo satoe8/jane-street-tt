@@ -97,7 +97,7 @@ def rtl_state(top, i):
         osr_cnt=int(sm.osr_cnt.value), isr_cnt=int(sm.isr_cnt.value),
         delay=int(sm.delay_cnt.value), div_cnt=int(sm.div_cnt.value),
         irq_armed=int(sm.irq_armed.value), crc=int(sm.crc.value),
-        trig_pend=int(sm.trig_pend.value),
+        trig_pend=int(sm.trig_pend.value), trig_q=int(sm.trig_q.value),
     )
 
 
@@ -107,6 +107,7 @@ def rtl_all(top, dut):
         g = top.g_sm[i]
         for k, v in rtl_state(top, i).items():
             got[f"{k}{i}"] = v
+        got[f"link{i}"] = int(g.lnk_d.value) if int(g.lnk_v.value) else None
         got[f"tx_n{i}"] = int(g.txf.count.value)
         got[f"rx_n{i}"] = int(g.rxf.count.value)
         if got[f"tx_n{i}"]:
@@ -125,6 +126,7 @@ def model_all(chip):
     for i in range(NUM_SM):
         for k, v in chip.sm[i].state().items():
             exp[f"{k}{i}"] = v
+        exp[f"link{i}"] = chip.link[i]
         exp[f"tx_n{i}"] = len(chip.tx[i].items)
         exp[f"rx_n{i}"] = len(chip.rx[i].items)
         if chip.tx[i].items:

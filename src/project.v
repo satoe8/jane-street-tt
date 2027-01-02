@@ -107,12 +107,13 @@ module tt_um_satoe8_pem #(
   wire [15:0] sm_oe_val    [0:NUM_SM-1];
   wire [7:0]  sm_irq_set   [0:NUM_SM-1];
   wire [7:0]  sm_irq_clr   [0:NUM_SM-1];
-  wire [NUM_SM-1:0] tx_full, tx_empty, rx_full, rx_empty, tx_pop, rx_push;
+  wire [NUM_SM-1:0] tx_full, tx_afull, tx_empty, rx_full, rx_afull, rx_empty, tx_pop, rx_push;
   wire [15:0] tx_head [0:NUM_SM-1];
   wire [15:0] rx_head [0:NUM_SM-1];
   wire [15:0] rx_din  [0:NUM_SM-1];
   // engine chaining: engine g talks to engine (g+1) mod NUM_SM (a ring)
   wire [NUM_SM-1:0] sm_trig, sm_trig_pend, chain_data;
+  wire [NUM_SM-1:0] link_v;      // a chained word in flight into engine g's TX FIFO
 
   // register address decode: 0x00-0x0F global, 0x10*(n+1) + k per engine
   wire [3:0] wr_sm  = h_wr_addr[7:4] - 4'd1;
@@ -166,24 +167,42 @@ module tt_um_satoe8_pem #(
       assign r_chainctl[g] = chainctl;
       assign chain_data[g] = chainctl[0];
 
-      // TX FIFO: fed by the host, or by the previous engine's pushes when that
-      // engine has CHAIN_DATA set (host writes to this TX FIFO are then ignored)
+      // Chain link into this engine: the previous engine's push (CHAIN_DATA)
+      // is registered here and lands in this TX FIFO one clock later, so no
+      // combinational path runs from one engine into the next.
+      reg         lnk_v;
+      reg  [15:0] lnk_d;
+      always @(posedge clk) begin
+        if (!rstn || sm_restart[g]) begin
+          lnk_v <= 1'b0;
+          lnk_d <= 16'd0;
+        end else begin
+          lnk_v <= chain_data[UP] && rx_push[UP];
+          if (chain_data[UP] && rx_push[UP]) lnk_d <= rx_din[UP];
+        end
+      end
+      assign link_v[g] = lnk_v;
+
+      // TX FIFO: fed by the host, or by the link when the previous engine has
+      // CHAIN_DATA set (host writes to this TX FIFO are then ignored)
       wire        host_tx_wr = wr_this && h_wr_addr[3:0] == 4'h0;
-      wire        tx_push_in = chain_data[UP] ? rx_push[UP] : host_tx_wr;
-      wire [15:0] tx_din_in  = chain_data[UP] ? rx_din[UP]  : h_wr_data;
-      // this engine's pushes go to its own RX FIFO, or to the next TX FIFO
-      wire        push_full  = chain_data[g] ? tx_full[DN] : rx_full[g];
+      wire        tx_push_in = lnk_v || (host_tx_wr && !chain_data[UP]);
+      wire [15:0] tx_din_in  = lnk_v ? lnk_d : h_wr_data;
+      // this engine's pushes go to its own RX FIFO, or over the link to the
+      // next TX FIFO; a word in flight counts toward that FIFO's 4 words
+      wire        push_full  = chain_data[g] ? (tx_full[DN] || (tx_afull[DN] && link_v[DN]))
+                                             : rx_full[g];
 
       pem_fifo txf (
           .clk(clk), .rst_n(rstn), .flush(sm_restart[g]),
           .push(tx_push_in), .din(tx_din_in),
-          .pop(tx_pop[g]), .dout(tx_head[g]), .full(tx_full[g]), .empty(tx_empty[g])
+          .pop(tx_pop[g]), .dout(tx_head[g]), .full(tx_full[g]), .afull(tx_afull[g]), .empty(tx_empty[g])
       );
       pem_fifo rxf (
           .clk(clk), .rst_n(rstn), .flush(sm_restart[g]),
           .push(rx_push[g] && !chain_data[g]), .din(rx_din[g]),
           .pop(h_rd_ack && rd_this && h_rd_addr[3:0] == 4'h1), .dout(rx_head[g]),
-          .full(rx_full[g]), .empty(rx_empty[g])
+          .full(rx_full[g]), .afull(rx_afull[g]), .empty(rx_empty[g])
       );
 
       // fetch: OR of the words whose one-hot select bit is set (exactly one)
@@ -208,7 +227,7 @@ module tt_um_satoe8_pem #(
           .tx_empty(tx_empty[g]), .tx_data(tx_head[g]), .tx_pop(tx_pop[g]),
           .rx_full(push_full), .rx_push(rx_push[g]), .rx_data(rx_din[g]),
           .irq_flags(irq_flags), .irq_set(sm_irq_set[g]), .irq_clr(sm_irq_clr[g]),
-          .trig_in(sm_trig[UP]), .trig_out(sm_trig[g]), .trig_pend(sm_trig_pend[g])
+          .trig_in(sm_trig[UP]), .trig_q(sm_trig[g]), .trig_pend(sm_trig_pend[g])
       );
     end
   endgenerate
@@ -294,7 +313,7 @@ module tt_um_satoe8_pem #(
             4'h8: h_rd_data = r_crcpoly[i];
             4'h9: h_rd_data = r_crcctrl[i];
             4'hA: h_rd_data = sm_crc[i];
-            4'hB: h_rd_data = {7'd0, sm_trig_pend[i], 4'd0, r_chainctl[i]};
+            4'hB: h_rd_data = {7'd0, sm_trig_pend[i] | sm_trig[(i + NUM_SM - 1) % NUM_SM], 4'd0, r_chainctl[i]};
             default: ;
           endcase
         end

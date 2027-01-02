@@ -20,6 +20,7 @@ module pem_fifo #(
     input  wire             pop,
     output wire [WIDTH-1:0] dout,   // head of the FIFO (valid when !empty)
     output wire             full,
+    output wire             afull,  // one free slot left
     output wire             empty
 );
   localparam DEPTH = 1 << DEPTH_LOG2;
@@ -30,6 +31,7 @@ module pem_fifo #(
 
   assign empty = (count == 0);
   assign full  = (count == DEPTH);
+  assign afull = (count == DEPTH - 1);
   assign dout  = mem[rd_ptr];
 
   wire do_push = push && (!full || pop);

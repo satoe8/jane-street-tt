@@ -57,10 +57,12 @@ module pem_sm (
     output reg  [7:0]  irq_set,
     output reg  [7:0]  irq_clr,
 
-    // chain trigger: trig_in is the previous engine's trig_out (same clock);
-    // it sets trig_pend, which WAIT ... trig reads and consumes
+    // chain trigger: trig_q is this engine's trigger, registered, so nothing
+    // combinational crosses between engines; trig_in is the previous engine's
+    // trig_q. A WAIT ... trig sees trig_pend | trig_in, so a trigger sent in
+    // one clock can be taken in the next.
     input  wire        trig_in,
-    output reg         trig_out,
+    output reg         trig_q,
     output reg         trig_pend
 );
   // ---------------- configuration fields ----------------
@@ -118,6 +120,8 @@ module pem_sm (
   // chain trigger configuration
   wire       trig_on_timeout = chainctrl[1];
   wire [1:0] trig_cond       = chainctrl[3:2];   // IRQ NEXT: 0/3 always, 1 if CRC != 0, 2 if CRC == 0
+  reg        trig_out;                           // trigger sent this clock (registered into trig_q)
+  wire       trig_seen = trig_pend || trig_in;   // what WAIT ... trig sees
 
   // ---------------- state ----------------
   reg [15:0] x, y, osr, isr;
@@ -205,9 +209,9 @@ module pem_sm (
       2'd0: wait_ok = (pins_in[arg[3:0]] == arg[7]);
       2'd1: wait_ok = (pins_rel[arg[3:0]] == arg[7]);
       // IRQ flag, or (arg[3] = 1) the chain trigger
-      2'd2: wait_ok = (arg[3] ? trig_pend : irq_flags[arg[2:0]]) == arg[7];
+      2'd2: wait_ok = (arg[3] ? trig_seen : irq_flags[arg[2:0]]) == arg[7];
       // timed wait: pin (arg[4] = 0) or IRQ flag / chain trigger (arg[4] = 1), counting Y down
-      default: wait_ok = arg[4] ? ((arg[3] ? trig_pend : irq_flags[arg[2:0]]) == arg[7])
+      default: wait_ok = arg[4] ? ((arg[3] ? trig_seen : irq_flags[arg[2:0]]) == arg[7])
                                 : (pins_rel[arg[3:0]] == arg[7]);
     endcase
   end
@@ -432,7 +436,12 @@ module pem_sm (
 
   // the trigger latch runs every clock, enabled or not, so no trigger is lost
   always @(posedge clk) begin
-    if (!rst_n || restart) trig_pend <= 1'b0;
-    else                   trig_pend <= (trig_pend && !trig_consume) || trig_in;
+    if (!rst_n || restart) begin
+      trig_pend <= 1'b0;
+      trig_q    <= 1'b0;
+    end else begin
+      trig_pend <= trig_seen && !trig_consume;
+      trig_q    <= trig_out;
+    end
   end
 endmodule

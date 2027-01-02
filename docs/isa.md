@@ -89,19 +89,22 @@ the rest of the engine. See `examples/sd_cmd.pem` (SD-card CRC-7).
 Engines form a ring: engine n talks to engine (n + 1) mod N. Each engine's
 `CHAINCTRL` register sets what it passes on.
 
-- **Data (CHAIN_DATA):** the engine's `PUSH` and autopush go straight into the
-  next engine's TX FIFO instead of its own RX FIFO, with no host in between.
-  When that FIFO is full the push behaves exactly as with a full RX FIFO: a
-  blocking push or autopush stalls, a non-blocking push drops the word. Host
-  writes to a TX FIFO that another engine feeds are ignored.
+- **Data (CHAIN_DATA):** the engine's `PUSH` and autopush go to the next
+  engine's TX FIFO instead of its own RX FIFO, with no host in between. The
+  word crosses a one-clock register (the link) and lands in that FIFO the clock
+  after the push; a word in flight counts toward the FIFO's 4 words. When the
+  FIFO is full the push behaves exactly as with a full RX FIFO: a blocking
+  push or autopush stalls, a non-blocking push drops the word. Host writes to a
+  TX FIFO that another engine feeds are ignored.
 - **Triggers:** one-bit events to the next engine, sent by
   - `IRQ NEXT` (`irq next`, IRQ with `arg[4]` set): fires always, only if the
     CRC register is non-zero (a failed check), or only if it is zero (a good
     check), as `CHAINCTRL[3:2]` says;
   - a timed `WAIT` that gives up (Y reached 0), when `CHAINCTRL[1]` is set.
 
-  The trigger lands in the next engine's latch at the end of the clock it is
-  sent in, so that engine can act on it in the very next clock. `wait 1 trig`
+  The trigger is registered in the sender and seen by the next engine in the
+  very next clock (its latch, or the register itself), so a `wait 1 trig` can
+  complete one clock after the `irq next`. `wait 1 trig`
   (or `wait 1 trig timeout`) waits for the latch and clears it when it
   matches; `wait 0 trig` waits until it is clear. The latch holds one event,
   runs whether or not its engine is enabled, and is readable at CHAINCTRL bit 8.

@@ -171,6 +171,8 @@ class PemEngine:
     irq_armed: bool = False
     crc: int = 0
     trig_pend: bool = False   # a trigger from the previous engine is waiting
+    trig_q: bool = False      # this engine's trigger, registered (seen by the next engine)
+    trig_in: bool = False     # the previous engine's trig_q this clock (set by the chip)
     cov: Counter = field(default_factory=Counter)   # functional coverage
 
     def restart(self):
@@ -181,18 +183,20 @@ class PemEngine:
         self.irq_armed = False
         self.crc = 0
         self.trig_pend = False
+        self.trig_q = False
 
     def state(self):
         return dict(pc=self.pc, x=self.x, y=self.y, osr=self.osr, isr=self.isr,
                     osr_cnt=self.osr_cnt, isr_cnt=self.isr_cnt, delay=self.delay,
                     div_cnt=self.div_cnt, irq_armed=int(self.irq_armed), crc=self.crc,
-                    trig_pend=int(self.trig_pend))
+                    trig_pend=int(self.trig_pend), trig_q=int(self.trig_q))
 
     def step(self, instr, pins_in, irq_flags, tx, rx):
         """Advance one system clock. tx / rx are Fifo objects (read only here:
         the chip applies pops and pushes from the returned SmEffects). rx is
         where this engine's pushes go: its own RX FIFO, or the next engine's TX
-        FIFO when CHAIN_DATA is set. trig_pend is updated by the chip."""
+        FIFO (through the link) when CHAIN_DATA is set. trig_pend and trig_q are
+        updated by the chip."""
         c = self.cfg
         e = SmEffects()
         if not self.enabled:
@@ -248,7 +252,7 @@ class PemEngine:
             elif src == 1:
                 ok = ((pins_rel >> (idx & 15)) & 1) == pol
             elif src == 2 or idx & 16:                 # IRQ flag or chain trigger (timed or not)
-                flag = int(self.trig_pend) if idx & 8 else (irq_flags >> (idx & 7)) & 1
+                flag = int(self.trig_pend or self.trig_in) if idx & 8 else (irq_flags >> (idx & 7)) & 1
                 ok = flag == pol
             else:                                      # timed wait on a pin
                 ok = ((pins_rel >> (idx & 15)) & 1) == pol
@@ -448,6 +452,8 @@ class PemChip:
         self.sm = [PemEngine() for _ in range(num_sm)]
         self.tx = [Fifo(fifo_depth) for _ in range(num_sm)]
         self.rx = [Fifo(fifo_depth) for _ in range(num_sm)]
+        self.link = [None] * num_sm   # chained word in flight into engine i's TX FIFO
+        self._landed = set()
         self.irq = 0
         self.od_mask = 0
         self.pin_out = 0
@@ -457,44 +463,68 @@ class PemChip:
         self.sm[i].restart()
         self.tx[i].items.clear()
         self.rx[i].items.clear()
+        self.link[i] = None
+
+    class _LinkView:
+        """What a chaining engine sees as 'full': the next TX FIFO, counting a
+        word already in flight on the link."""
+        def __init__(self, fifo, in_flight):
+            self.full = len(fifo.items) + int(in_flight) >= fifo.depth
 
     def push_target(self, i):
-        """Where engine i's pushes go: its RX FIFO, or (CHAIN_DATA) the next
-        engine's TX FIFO. Engines form a ring: i -> (i + 1) mod N."""
+        """Where engine i's pushes go: its RX FIFO, or (CHAIN_DATA) over a
+        one-clock link into the next engine's TX FIFO. Engines form a ring:
+        i -> (i + 1) mod N."""
         n = len(self.sm)
-        return self.tx[(i + 1) % n] if self.sm[i].cfg.chain_data else self.rx[i]
+        if not self.sm[i].cfg.chain_data:
+            return self.rx[i]
+        dn = (i + 1) % n
+        return self._LinkView(self.tx[dn], self.link[dn] is not None)
 
     def host_tx_push(self, i, v):
-        """A host write to engine i's TX FIFO; ignored while the previous engine
-        feeds that FIFO (CHAIN_DATA)."""
+        """A host write to engine i's TX FIFO in the clock just stepped; ignored
+        while the previous engine feeds that FIFO (CHAIN_DATA) or when a
+        chained word landed there in the same clock."""
         n = len(self.sm)
-        if not self.sm[(i - 1) % n].cfg.chain_data:
+        if not self.sm[(i - 1) % n].cfg.chain_data and i not in self._landed:
             self.tx[i].push(v)
 
     def step(self, pins_in):
         """One system clock. pins_in is the synchronised 16-bit pin vector the
         engines see this cycle."""
         n = len(self.sm)
+        for i, sm in enumerate(self.sm):
+            sm.trig_in = self.sm[(i - 1) % n].trig_q
         effects = [sm.step(self.imem[sm.pc], pins_in, self.irq, self.tx[i], self.push_target(i))
                    for i, sm in enumerate(self.sm)]
-        targets = [self.push_target(i) for i in range(n)]
         out, oe, irq = self.pin_out, self.pin_oe, self.irq
         for i, e in enumerate(effects):
             out = (out & ~e.out_mask) | (e.out_val & e.out_mask)
             oe = (oe & ~e.oe_mask) | (e.oe_val & e.oe_mask)
             irq = (irq & ~e.irq_clr) | e.irq_set
-        # FIFO handshakes all land on the same clock edge: pops first, so a
-        # push into a FIFO that is popped in the same clock is accepted
+        # FIFO handshakes all land on the same clock edge: pops first, then
+        # words arriving over the links, then pushes into RX FIFOs
         for i, e in enumerate(effects):
             if e.tx_pop:
                 self.tx[i].pop()
+        self._landed = set()
+        for i in range(n):
+            if self.link[i] is not None:
+                self.tx[i].push(self.link[i])
+                self._landed.add(i)
+        new_link = [None] * n
         for i, e in enumerate(effects):
             if e.rx_push:
-                targets[i].push(e.rx_data)
-        # chain triggers: engine i's trigger reaches engine i + 1's latch
+                if self.sm[i].cfg.chain_data:
+                    new_link[(i + 1) % n] = e.rx_data & M16
+                else:
+                    self.rx[i].push(e.rx_data)
+        self.link = new_link
+        # chain triggers: registered in the sender, seen by the next engine
         for i, sm in enumerate(self.sm):
-            up = effects[(i - 1) % n]
-            sm.trig_pend = (sm.trig_pend and not effects[i].trig_consume) or up.trig_out
+            sm.trig_pend = (sm.trig_pend or sm.trig_in) and not effects[i].trig_consume
+        for i, sm in enumerate(self.sm):
+            sm.trig_q = effects[i].trig_out
         self.pin_out, self.pin_oe, self.irq = out & M16, oe & M16, irq & 0xFF
         return effects
 
