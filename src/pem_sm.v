@@ -26,6 +26,7 @@ module pem_sm (
     input  wire [15:0] pinctrl1,
     input  wire [15:0] crcpoly,
     input  wire [15:0] crcctrl,
+    input  wire [3:0]  chainctrl,   // [1] trigger on timed-WAIT timeout, [3:2] IRQ NEXT condition
 
     // instruction fetch: pc, plus the same value as a one-hot select so the
     // fetch is one AND-OR level deep instead of a 5-level mux tree on pc
@@ -54,7 +55,13 @@ module pem_sm (
     // shared IRQ flags
     input  wire [7:0]  irq_flags,
     output reg  [7:0]  irq_set,
-    output reg  [7:0]  irq_clr
+    output reg  [7:0]  irq_clr,
+
+    // chain trigger: trig_in is the previous engine's trig_out (same clock);
+    // it sets trig_pend, which WAIT ... trig reads and consumes
+    input  wire        trig_in,
+    output reg         trig_out,
+    output reg         trig_pend
 );
   // ---------------- configuration fields ----------------
   wire [4:0] wrap_top    = execctrl[4:0];
@@ -107,6 +114,10 @@ module pem_sm (
   wire [4:0] crc_w        = (crcctrl[4:0] == 5'd0 || crcctrl[4:0] > 5'd16) ? 5'd16 : crcctrl[4:0];
   wire       crc_feed_out = crcctrl[5];   // bits leaving on OUT PINS
   wire       crc_feed_in  = crcctrl[6];   // bits arriving on IN PINS
+
+  // chain trigger configuration
+  wire       trig_on_timeout = chainctrl[1];
+  wire [1:0] trig_cond       = chainctrl[3:2];   // IRQ NEXT: 0/3 always, 1 if CRC != 0, 2 if CRC == 0
 
   // ---------------- state ----------------
   reg [15:0] x, y, osr, isr;
@@ -193,9 +204,11 @@ module pem_sm (
     case (arg[6:5])
       2'd0: wait_ok = (pins_in[arg[3:0]] == arg[7]);
       2'd1: wait_ok = (pins_rel[arg[3:0]] == arg[7]);
-      2'd2: wait_ok = (irq_flags[arg[2:0]] == arg[7]);
-      // timed wait: pin (arg[4] = 0) or IRQ flag (arg[4] = 1), counting Y down
-      default: wait_ok = arg[4] ? (irq_flags[arg[2:0]] == arg[7]) : (pins_rel[arg[3:0]] == arg[7]);
+      // IRQ flag, or (arg[3] = 1) the chain trigger
+      2'd2: wait_ok = (arg[3] ? trig_pend : irq_flags[arg[2:0]]) == arg[7];
+      // timed wait: pin (arg[4] = 0) or IRQ flag / chain trigger (arg[4] = 1), counting Y down
+      default: wait_ok = arg[4] ? ((arg[3] ? trig_pend : irq_flags[arg[2:0]]) == arg[7])
+                                : (pins_rel[arg[3:0]] == arg[7]);
     endcase
   end
 
@@ -244,6 +257,10 @@ module pem_sm (
   reg [4:0]  n_osr_cnt, n_isr_cnt;
   reg        n_irq_armed;
   reg [15:0] n_crc;
+  reg        trig_consume;
+  wire       crc_is_zero = (crc == 16'd0);
+  wire       next_ok     = (trig_cond == 2'd1) ? !crc_is_zero :
+                           (trig_cond == 2'd2) ?  crc_is_zero : 1'b1;
   // the CRC sees one bit per OUT / IN PINS: the first bit to leave the OSR
   // (the bit on out_base) or the bit read from in_base
   wire        out_feed0 = out_shr ? out_data[0] : out_data[bitcnt - 5'd1];
@@ -256,6 +273,7 @@ module pem_sm (
     n_crc = crc;
     tx_pop = 1'b0; rx_push = 1'b0; rx_data = isr;
     irq_set = 8'd0; irq_clr = 8'd0;
+    trig_out = 1'b0; trig_consume = 1'b0;
     pin_out_mask = 16'd0; pin_out_val = 16'd0;
     pin_oe_mask  = 16'd0; pin_oe_val  = 16'd0;
 
@@ -273,9 +291,13 @@ module pem_sm (
             if (f_a == 3'd4) n_y = y - 16'd1;
             if (jmp_ok) n_pc = f_b;
           end
-          3'b001: begin // WAIT (IRQ wait-for-1 clears the flag when it matched)
-            if (wait_ok && arg[7] && (arg[6:5] == 2'd2 || (arg[6:5] == 2'd3 && arg[4])))
-              irq_clr[arg[2:0]] = 1'b1;
+          3'b001: begin // WAIT (wait-for-1 on an IRQ flag / the trigger consumes it when it matched)
+            if (wait_ok && arg[7] && (arg[6:5] == 2'd2 || (arg[6:5] == 2'd3 && arg[4]))) begin
+              if (arg[3]) trig_consume = 1'b1;
+              else        irq_clr[arg[2:0]] = 1'b1;
+            end
+            // a timed wait that gave up can tell the next engine
+            if (arg[6:5] == 2'd3 && !wait_ok && trig_on_timeout) trig_out = 1'b1;
           end
           3'b010: begin // IN
             if (f_a == 3'd0 && crc_feed_in) n_crc = crc_step(crc, in_bits[0], crcpoly, crc_w);
@@ -338,9 +360,12 @@ module pem_sm (
               default: ;
             endcase
           end
-          3'b110: begin // IRQ
+          3'b110: begin // IRQ (arg[4] = 1: IRQ NEXT, a trigger to the next engine)
             if (arg[6]) irq_clr[arg[2:0]] = 1'b1;
-            else if (!arg[5]) irq_set[arg[2:0]] = 1'b1;
+            else if (!arg[5]) begin
+              if (arg[4]) trig_out = next_ok;
+              else        irq_set[arg[2:0]] = 1'b1;
+            end
           end
           default: begin // SET
             case (f_a)
@@ -403,5 +428,11 @@ module pem_sm (
       irq_armed <= n_irq_armed;
       crc       <= n_crc;
     end
+  end
+
+  // the trigger latch runs every clock, enabled or not, so no trigger is lost
+  always @(posedge clk) begin
+    if (!rst_n || restart) trig_pend <= 1'b0;
+    else                   trig_pend <= (trig_pend && !trig_consume) || trig_in;
   end
 endmodule

@@ -91,6 +91,16 @@ Per engine n at base `0x10 * (n + 1)`:
 | +8 | CRCPOLY | CRC polynomial (leading term dropped) |
 | +9 | CRCCTRL | `[4:0]` width (0 = 16), `[5]` CRC sees OUT PINS, `[6]` CRC sees IN PINS |
 | +A | CRC | R: current CRC value |
+| +B | CHAINCTRL | `[0]` CHAIN_DATA (this engine's pushes go to engine n+1's TX FIFO), `[1]` a timed WAIT that gives up triggers engine n+1, `[3:2]` when IRQ NEXT fires (0 always, 1 CRC != 0, 2 CRC == 0, 3 always); R `[8]`: trigger from engine n-1 pending |
+
+Engines form a ring for chaining: engine n feeds engine (n + 1) mod N. With
+CHAIN_DATA set, engine n's PUSH / autopush goes to the next engine's TX FIFO
+and stalls while that FIFO is full (exactly as it would on a full RX FIFO);
+host writes to that TX FIFO are ignored while it is fed. A chain trigger
+reaches the next engine the clock after it is sent and stays latched there
+(one bit, so two triggers before it is taken count as one) until a
+`WAIT 1 TRIG` takes it. The latch runs whether or not that engine is enabled,
+and is cleared by reset and by restarting that engine.
 
 ## Open questions / to decide
 

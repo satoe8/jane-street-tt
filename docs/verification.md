@@ -9,10 +9,10 @@ This becomes the verification section of the write-up.
 | Golden model | a cycle-accurate Python model of the engines, FIFOs, IRQ flags, pin merge and open-drain pads, written from `docs/isa.md`, not from the RTL | `tools/pemsim.py` |
 | Model unit tests | the model and assembler run every example program (UART TX / RX, SPI loopback, I2C against the target model) | `tools/test_pemsim.py` (pytest) |
 | Bus reference models | an I2C register target (ACK / NACK, repeated START, clock stretching) and UART frame helpers, sampled once per clock so the same code drives model tests and RTL tests | `tools/busmodels.py` |
-| Directed RTL tests | host port (ID, registers, imem bursts) and end-to-end protocol examples over the real SPI host port: UART TX and RX (with a framing error), SPI loopback, I2C write / read-back, clock stretching and NACK | `test/test.py` (cocotb) |
-| Random differential test | random programs + random configuration + random input pins + random host FIFO traffic; RTL and model compared on every clock: PC, X, Y, OSR, ISR, both counters, delay, divider, IRQ state, FIFO levels and heads, pin registers and pads | `test/test_random.py` (cocotb) |
+| Directed RTL tests | host port (ID, registers, imem bursts) and end-to-end protocol examples over the real SPI host port: UART TX and RX (with a framing error), SPI loopback, I2C write / read-back, clock stretching and NACK, SD-card CRC-7, pulse capture, and a two-engine chain (CRC-8 sniffer handing frames and verdicts to a responder) | `test/test.py` (cocotb) |
+| Random differential test | random programs + random configuration of both engines (including chaining: data handoff, backpressure, IRQ NEXT, timeout triggers, trigger waits) + random enable masks + random input pins + random host FIFO traffic; RTL and model compared on every clock: for each engine PC, X, Y, OSR, ISR, both counters, delay, divider, IRQ state, CRC, trigger latch, FIFO levels and heads; plus IRQ flags, pin registers and pads; and that each engine fetched `imem[pc]` | `test/test_random.py` (cocotb) |
 | Gate-level simulation | the pin-level cocotb tests on the hardened netlist (the random test needs internal register names, so it runs on RTL only) | GitHub `gl_test` job |
-| Planned | formal checks (SymbiYosys) on the FIFO and host port; two-engine random runs; protocol tests against independent reference models | |
+| Planned | formal checks (SymbiYosys) on the FIFO and host port; protocol tests against independent reference models | |
 
 Reproduce a random run: `cd test && make TESTCASE=test_random_programs RANDOM_SEED=12 RANDOM_TRIALS=100 RANDOM_CYCLES=4000`.
 

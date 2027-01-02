@@ -73,6 +73,7 @@ class SmConfig:
     pinctrl1: int = 0
     crcpoly: int = 0
     crcctrl: int = 0
+    chainctrl: int = 0
 
     # decoded fields
     @property
@@ -121,6 +122,12 @@ class SmConfig:
     def crc_feed_out(self): return bool(self.crcctrl & (1 << 5))
     @property
     def crc_feed_in(self): return bool(self.crcctrl & (1 << 6))
+    @property
+    def chain_data(self): return bool(self.chainctrl & 1)
+    @property
+    def trig_on_timeout(self): return bool(self.chainctrl & 2)
+    @property
+    def trig_cond(self): return (self.chainctrl >> 2) & 3
 
 
 def crc_update(crc, bits, poly, width):
@@ -144,6 +151,8 @@ class SmEffects:
     rx_data: int = 0
     irq_set: int = 0
     irq_clr: int = 0
+    trig_out: bool = False      # trigger to the next engine (this clock)
+    trig_consume: bool = False  # a WAIT ... trig matched and took the pending trigger
 
 
 @dataclass
@@ -161,6 +170,7 @@ class PemEngine:
     div_cnt: int = 0
     irq_armed: bool = False
     crc: int = 0
+    trig_pend: bool = False   # a trigger from the previous engine is waiting
     cov: Counter = field(default_factory=Counter)   # functional coverage
 
     def restart(self):
@@ -170,15 +180,19 @@ class PemEngine:
         self.delay = self.div_cnt = 0
         self.irq_armed = False
         self.crc = 0
+        self.trig_pend = False
 
     def state(self):
         return dict(pc=self.pc, x=self.x, y=self.y, osr=self.osr, isr=self.isr,
                     osr_cnt=self.osr_cnt, isr_cnt=self.isr_cnt, delay=self.delay,
-                    div_cnt=self.div_cnt, irq_armed=int(self.irq_armed), crc=self.crc)
+                    div_cnt=self.div_cnt, irq_armed=int(self.irq_armed), crc=self.crc,
+                    trig_pend=int(self.trig_pend))
 
     def step(self, instr, pins_in, irq_flags, tx, rx):
         """Advance one system clock. tx / rx are Fifo objects (read only here:
-        the chip applies pops and pushes from the returned SmEffects)."""
+        the chip applies pops and pushes from the returned SmEffects). rx is
+        where this engine's pushes go: its own RX FIFO, or the next engine's TX
+        FIFO when CHAIN_DATA is set. trig_pend is updated by the chip."""
         c = self.cfg
         e = SmEffects()
         if not self.enabled:
@@ -233,10 +247,9 @@ class PemEngine:
                 ok = ((pins_in >> (idx & 15)) & 1) == pol
             elif src == 1:
                 ok = ((pins_rel >> (idx & 15)) & 1) == pol
-            elif src == 2:
-                ok = ((irq_flags >> (idx & 7)) & 1) == pol
-            elif idx & 16:                             # timed wait on an IRQ flag
-                ok = ((irq_flags >> (idx & 7)) & 1) == pol
+            elif src == 2 or idx & 16:                 # IRQ flag or chain trigger (timed or not)
+                flag = int(self.trig_pend) if idx & 8 else (irq_flags >> (idx & 7)) & 1
+                ok = flag == pol
             else:                                      # timed wait on a pin
                 ok = ((pins_rel >> (idx & 15)) & 1) == pol
             timed = src == 3
@@ -244,7 +257,12 @@ class PemEngine:
             if stall and timed:
                 self.y = (self.y - 1) & M16            # one tick less left
             if ok and pol and (src == 2 or (timed and idx & 16)):
-                e.irq_clr |= 1 << (idx & 7)
+                if idx & 8:
+                    e.trig_consume = True
+                else:
+                    e.irq_clr |= 1 << (idx & 7)
+            if timed and not ok and not stall and c.trig_on_timeout:
+                e.trig_out = True                      # gave up: tell the next engine
         elif op == 2:                                  # IN
             bits = src_val(fa, regs) & lowmask(n)
             if c.in_shr:
@@ -352,7 +370,10 @@ class PemEngine:
             elif clear:
                 e.irq_clr |= 1 << idx
             elif not wait:
-                e.irq_set |= 1 << idx
+                if arg & 0x10:                         # IRQ NEXT
+                    e.trig_out = {1: self.crc != 0, 2: self.crc == 0}.get(c.trig_cond, True)
+                else:
+                    e.irq_set |= 1 << idx
         else:                                          # SET
             if fa == 0:
                 e.out_mask, e.out_val = set_mask_pins, rotl16(fb, c.set_base)
@@ -383,6 +404,12 @@ class PemEngine:
                 self.cov["crc fed by " + ("IN" if op == 2 else "OUT")] += 1
             if self.pc == c.wrap_top and op != 0:
                 self.cov["wrap"] += 1
+            if e.trig_out:
+                self.cov["trigger sent (" + ("irq next" if op == 6 else "timeout") + ")"] += 1
+            if e.trig_consume:
+                self.cov["trigger consumed"] += 1
+            if e.rx_push and c.chain_data:
+                self.cov["chained push"] += 1
         if side_en:
             self.cov["side-set " + ("pindir" if c.side_pindir else "value")] += 1
         if delay and not stall:
@@ -393,6 +420,7 @@ class PemEngine:
             e.tx_pop = e.rx_push = False
             e.out_mask = e.oe_mask = 0
             e.irq_clr = 0
+            e.trig_out = e.trig_consume = False
         else:
             self.irq_armed = False
             for k, v in nxt.items():
@@ -430,20 +458,43 @@ class PemChip:
         self.tx[i].items.clear()
         self.rx[i].items.clear()
 
+    def push_target(self, i):
+        """Where engine i's pushes go: its RX FIFO, or (CHAIN_DATA) the next
+        engine's TX FIFO. Engines form a ring: i -> (i + 1) mod N."""
+        n = len(self.sm)
+        return self.tx[(i + 1) % n] if self.sm[i].cfg.chain_data else self.rx[i]
+
+    def host_tx_push(self, i, v):
+        """A host write to engine i's TX FIFO; ignored while the previous engine
+        feeds that FIFO (CHAIN_DATA)."""
+        n = len(self.sm)
+        if not self.sm[(i - 1) % n].cfg.chain_data:
+            self.tx[i].push(v)
+
     def step(self, pins_in):
         """One system clock. pins_in is the synchronised 16-bit pin vector the
         engines see this cycle."""
-        effects = [sm.step(self.imem[sm.pc], pins_in, self.irq, self.tx[i], self.rx[i])
+        n = len(self.sm)
+        effects = [sm.step(self.imem[sm.pc], pins_in, self.irq, self.tx[i], self.push_target(i))
                    for i, sm in enumerate(self.sm)]
+        targets = [self.push_target(i) for i in range(n)]
         out, oe, irq = self.pin_out, self.pin_oe, self.irq
         for i, e in enumerate(effects):
             out = (out & ~e.out_mask) | (e.out_val & e.out_mask)
             oe = (oe & ~e.oe_mask) | (e.oe_val & e.oe_mask)
             irq = (irq & ~e.irq_clr) | e.irq_set
+        # FIFO handshakes all land on the same clock edge: pops first, so a
+        # push into a FIFO that is popped in the same clock is accepted
+        for i, e in enumerate(effects):
             if e.tx_pop:
                 self.tx[i].pop()
+        for i, e in enumerate(effects):
             if e.rx_push:
-                self.rx[i].push(e.rx_data)
+                targets[i].push(e.rx_data)
+        # chain triggers: engine i's trigger reaches engine i + 1's latch
+        for i, sm in enumerate(self.sm):
+            up = effects[(i - 1) % n]
+            sm.trig_pend = (sm.trig_pend and not effects[i].trig_consume) or up.trig_out
         self.pin_out, self.pin_oe, self.irq = out & M16, oe & M16, irq & 0xFF
         return effects
 

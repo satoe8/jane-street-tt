@@ -1,4 +1,4 @@
-# PEM instruction set (v0.3, draft)
+# PEM instruction set (v0.4, draft)
 
 Each pin engine runs 16-bit instructions from a shared 32-word instruction
 memory. One instruction issues per engine tick (the tick rate is set by
@@ -35,7 +35,7 @@ after the instruction completes (not while it stalls).
 | 011 | `OUT dst, n` | `[7:5]` destination, `[4:0]` bit count (0 = 16) |
 | 100 | `PUSH` / `PULL` | `[7]` 1 = PULL, `[6]` iffull / ifempty, `[5]` block |
 | 101 | `MOV dst, op src` | `[7:5]` destination, `[4:3]` op, `[2:0]` source |
-| 110 | `IRQ mode idx` | `[6]` clear, `[5]` wait, `[2:0]` flag |
+| 110 | `IRQ mode idx` | `[6]` clear, `[5]` wait, `[4]` next (chain trigger), `[2:0]` flag |
 | 111 | `SET dst, value` | `[7:5]` destination, `[4:0]` value |
 
 **JMP conditions:** 0 always, 1 `!x`, 2 `x--` (jump if X != 0, then decrement),
@@ -43,11 +43,13 @@ after the instruction completes (not while it stalls).
 (OSR not yet empty).
 
 **WAIT sources:** 0 `gpio` (absolute input pin 0..15), 1 `pin` (relative to
-`in_base`), 2 `irq` (flag 0..7; waiting for 1 clears the flag), 3 timed wait.
+`in_base`), 2 `irq` (flag 0..7; waiting for 1 clears the flag; with `arg[3]`
+set it waits on the chain trigger instead, see below), 3 timed wait.
 
 **Timed WAIT** (source 3): `wait pol pin n timeout` or `wait pol irq n timeout`.
 `arg[4]` selects the IRQ form, `arg[3:0]` the pin (relative to `in_base`) or
-`arg[2:0]` the flag. Every tick the condition is false, Y counts down by one;
+`arg[2:0]` the flag; in the IRQ form `arg[3]` selects the chain trigger
+(`wait pol trig timeout`). Every tick the condition is false, Y counts down by one;
 when Y reaches 0 the engine gives up and moves on. So afterwards `jmp !y`
 tells a timeout from a match (preload Y with at least 1), and with Y preloaded
 to 65535, `mov x, !y` is the number of ticks spent waiting. One instruction
@@ -82,6 +84,32 @@ It takes one bit per instruction on purpose: that is what a serial line needs,
 and a 16-step chain for multi-bit shifts would have cost more logic depth than
 the rest of the engine. See `examples/sd_cmd.pem` (SD-card CRC-7).
 
+## Engine chaining
+
+Engines form a ring: engine n talks to engine (n + 1) mod N. Each engine's
+`CHAINCTRL` register sets what it passes on.
+
+- **Data (CHAIN_DATA):** the engine's `PUSH` and autopush go straight into the
+  next engine's TX FIFO instead of its own RX FIFO, with no host in between.
+  When that FIFO is full the push behaves exactly as with a full RX FIFO: a
+  blocking push or autopush stalls, a non-blocking push drops the word. Host
+  writes to a TX FIFO that another engine feeds are ignored.
+- **Triggers:** one-bit events to the next engine, sent by
+  - `IRQ NEXT` (`irq next`, IRQ with `arg[4]` set): fires always, only if the
+    CRC register is non-zero (a failed check), or only if it is zero (a good
+    check), as `CHAINCTRL[3:2]` says;
+  - a timed `WAIT` that gives up (Y reached 0), when `CHAINCTRL[1]` is set.
+
+  The trigger lands in the next engine's latch at the end of the clock it is
+  sent in, so that engine can act on it in the very next clock. `wait 1 trig`
+  (or `wait 1 trig timeout`) waits for the latch and clears it when it
+  matches; `wait 0 trig` waits until it is clear. The latch holds one event,
+  runs whether or not its engine is enabled, and is readable at CHAINCTRL bit 8.
+
+So one engine can do the bit level (sampling, CRC, bit stuffing) and pass
+words and verdicts to another doing the framing or the response, each with its
+own pins and clock divider. See `examples/crc_sniff.pem` + `examples/crc_ack.pem`.
+
 ## Shift registers and FIFOs
 
 X and Y are 16-bit scratch registers. OSR (output) and ISR (input) are 16-bit
@@ -103,6 +131,4 @@ designed for. Encodings are reserved now so the assembler and ISS stay stable.
 
 1. **Timed WAIT**: done (see above). IN source 4 stays reserved.
 2. **CRC / LFSR unit**: done (see above). OUT destination 7 stays reserved.
-3. **Engine chaining**: an engine's RX FIFO can feed the next engine's TX FIFO,
-   so a protocol can be split into layers (framing engine -> bit engine with
-   bit stuffing / NRZI), which is what USB low-speed and CAN need.
+3. **Engine chaining**: done (see above).

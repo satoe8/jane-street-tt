@@ -44,6 +44,9 @@ async def test_id_and_registers(dut):
             assert got == v, f"sm{sm} reg {off}: wrote {v:04x} read {got:04x}"
     # both engines start with empty FIFOs: rx_empty=1, tx_empty=1
     assert await host.read_reg(R.REG_STATUS) == 0xAA
+    # CHAINCTRL keeps 4 bits; bit 8 (trigger pending) starts clear
+    await host.write_reg(R.sm_reg(1, R.SM_CHAINCTRL), 0xFFFF)
+    assert await host.read_reg(R.sm_reg(1, R.SM_CHAINCTRL)) == 0x000F
 
 
 @cocotb.test()
@@ -296,3 +299,52 @@ async def test_sd_cmd_crc7(dut):
         await ClockCycles(dut.clk, 6 * 8 * 4 * 2 + 200)
         got = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, 48, 8)]
         assert got == cmd + [crc_byte], f"sent {[hex(b) for b in got]}"
+
+
+def crc8(byte, poly=0x07):
+    crc = 0
+    for k in range(8):
+        fb = ((byte >> (7 - k)) & 1) ^ (crc >> 7)
+        crc = ((crc << 1) & 0xFF) ^ (poly if fb else 0)
+    return crc
+
+
+@cocotb.test()
+async def test_chain_crc_sniff_ack(dut):
+    """Chaining demo: engine 0 sniffs CRC-8 frames on two input pins and hands
+    each frame to engine 1 (data chain, no host); it triggers engine 1 only when
+    the CRC checks out. Engine 1 shows good bytes on uio and raises an error pin
+    (uo[1]) for a bad frame."""
+    host = await reset(dut)
+    await host.load_program(0, read_example("crc_sniff.pem"), origin=0,
+                            pin1=R.pinctrl1(in_base=8))          # pin 8 = data (ui[3]), 9 = clock (ui[4])
+    await host.write_reg(R.sm_reg(0, R.SM_CRCPOLY), 0x07)
+    await host.write_reg(R.sm_reg(0, R.SM_CRCCTRL), R.crcctrl(8, feed_in=True))
+    await host.write_reg(R.sm_reg(0, R.SM_CHAINCTRL), R.chainctrl(data=True, trig_cond=R.TRIG_IF_CRC_OK))
+    await host.load_program(1, read_example("crc_ack.pem"), origin=8,
+                            pin0=R.pinctrl0(out_base=0, out_count=8, set_base=8, set_count=1))
+    await host.start(0b11)
+
+    async def send(word):
+        for k in range(16):
+            d = (word >> (15 - k)) & 1
+            host.set_input_pins(d)                # clock low, data set up
+            await ClockCycles(dut.clk, 4)
+            host.set_input_pins(d | 2)            # rising clock edge
+            await ClockCycles(dut.clk, 4)
+        host.set_input_pins(0)
+        await ClockCycles(dut.clk, 60)
+
+    def seen():
+        return int(dut.uio_out.value), int(dut.uio_oe.value), (int(dut.uo_out.value) >> 1) & 1
+
+    await send((0xA5 << 8) | crc8(0xA5))
+    assert seen() == (0xA5, 0xFF, 0)
+    await send((0x3C << 8) | (crc8(0x3C) ^ 0x10))    # one bit of the CRC flipped
+    assert seen() == (0xA5, 0xFF, 1)
+    await send((0x3C << 8) | crc8(0x3C))
+    assert seen() == (0x3C, 0xFF, 0)
+    # the frames went engine to engine: engine 0's RX FIFO never saw them, and
+    # engine 1 took every trigger it was sent
+    assert await host.read_reg(R.REG_STATUS) & 0x0F == 0x0A
+    assert await host.read_reg(R.sm_reg(1, R.SM_CHAINCTRL)) & 0x100 == 0

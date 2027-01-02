@@ -278,3 +278,86 @@ def test_sd_cmd_crc7_model():
     assert out[:6] == [0x40, 0, 0, 0, 0, 0x95], [hex(b) for b in out]
     out = sd_cmd_run(chip, [0x48, 0, 0, 0x01, 0xAA], lambda: chip.step(0))
     assert out[:6] == [0x48, 0, 0, 0x01, 0xAA, 0x87], [hex(b) for b in out]
+
+
+# ---------------- engine chaining ----------------
+
+def crc8(byte, poly=0x07):
+    from pemsim import crc_update
+    return crc_update(0, [(byte >> (7 - k)) & 1 for k in range(8)], poly, 8)
+
+
+def test_chain_crc_demo_model():
+    """Engine 0 checks CRC-8 frames on a wire and triggers engine 1 only for
+    good ones; engine 1 shows good bytes and flags bad frames."""
+    chip = PemChip()
+    load(chip, 0, "crc_sniff.pem", origin=0, shift=0, pin1=R.pinctrl1(in_base=8))
+    chip.sm[0].cfg.crcpoly, chip.sm[0].cfg.crcctrl = 0x07, R.crcctrl(8, feed_in=True)
+    chip.sm[0].cfg.chainctrl = R.chainctrl(data=True, trig_cond=R.TRIG_IF_CRC_OK)
+    load(chip, 1, "crc_ack.pem", origin=8, shift=0,
+         pin0=R.pinctrl0(out_base=0, out_count=8, set_base=8, set_count=1))
+
+    def send(word):
+        for k in range(16):
+            d = (word >> (15 - k)) & 1
+            for c in (0, 0, 0, 1, 1, 1):
+                chip.step((d << 8) | (c << 9))
+        for _ in range(40):
+            chip.step(0)
+
+    send((0xA5 << 8) | crc8(0xA5))
+    assert (chip.pin_out & 0xFF, chip.pin_oe & 0xFF, (chip.pin_out >> 8) & 1) == (0xA5, 0xFF, 0)
+    send((0x3C << 8) | (crc8(0x3C) ^ 0x10))           # corrupted CRC
+    assert (chip.pin_out & 0xFF, (chip.pin_out >> 8) & 1) == (0xA5, 1)
+    send((0x3C << 8) | crc8(0x3C))
+    assert (chip.pin_out & 0xFF, (chip.pin_out >> 8) & 1) == (0x3C, 0)
+
+
+def test_chain_backpressure_and_host_writes():
+    """A chained PUSH stalls while the next TX FIFO is full; host writes to a
+    fed TX FIFO are ignored."""
+    chip = PemChip()
+    prog = assemble("set x, 7\nloop:\nmov isr, x\npush\njmp x-- loop\nspin:\njmp spin")
+    chip.imem[:len(prog.words)] = prog.words
+    chip.sm[0].cfg.execctrl = R.execctrl(31, 0)
+    chip.sm[0].cfg.chainctrl = R.chainctrl(data=True)
+    chip.restart(0)
+    chip.sm[0].enabled = True
+    for _ in range(60):
+        chip.step(0)
+    assert [w for w in chip.tx[1].items] == [7, 6, 5, 4]     # depth 4, rest waiting
+    assert chip.sm[0].pc == 2 and chip.rx[0].empty            # stalled on the PUSH
+    chip.host_tx_push(1, 0x1234)
+    assert len(chip.tx[1].items) == 4 and 0x1234 not in chip.tx[1].items
+    chip.tx[1].pop()
+    for _ in range(3):
+        chip.step(0)
+    assert chip.tx[1].items == [6, 5, 4, 3]
+
+
+def test_chain_trigger_latch_and_timeout():
+    """IRQ NEXT reaches the next engine one clock later and waits there until a
+    WAIT 1 TRIG takes it; a timed WAIT that gives up can trigger too."""
+    chip = PemChip()
+    a = assemble("set y, 3\nwait 1 pin 0 timeout\nirq next\nspin:\njmp spin")
+    b = assemble("wait 1 trig\nset x, 1\nwait 1 trig\nset x, 2\nspin:\njmp spin")
+    chip.imem[0:len(a.words)] = a.words
+    chip.imem[8:8 + len(b.words)] = b.relocated(8)[0]
+    chip.sm[0].cfg.execctrl = R.execctrl(31, 0, entry=0)
+    chip.sm[0].cfg.chainctrl = R.chainctrl(trig_on_timeout=True)
+    chip.sm[1].cfg.execctrl = R.execctrl(31, 0, entry=8)
+    for i in (0, 1):
+        chip.restart(i)
+    chip.sm[0].enabled = True               # engine 1 stays off: triggers must wait
+    sent = []
+    for cyc in range(20):
+        e = chip.step(0)
+        if e[0].trig_out:
+            sent.append(cyc)
+    assert len(sent) == 2                   # timeout, then IRQ NEXT, one clock apart
+    assert chip.sm[1].trig_pend             # latched although engine 1 is off
+    chip.sm[1].enabled = True
+    for _ in range(10):
+        chip.step(0)
+    assert chip.sm[1].x == 1                # two triggers collapse into one pending event
+    assert chip.sm[1].pc == 10 and not chip.sm[1].trig_pend

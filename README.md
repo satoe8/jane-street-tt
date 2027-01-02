@@ -23,6 +23,7 @@ over SPI.
 | `examples/spi_ctrl.pem` | SPI controller, mode 0, full duplex | MOSI-to-MISO loopback |
 | `examples/pulse_measure.pem` | measures high pulses in clock ticks with the timed WAIT (pulse width, IR, auto-baud building block) | random pulse widths, and a pulse that never ends |
 | `examples/sd_cmd.pem` | SD-card command over SPI with the CRC-7 computed on the chip | the known CRC bytes of CMD0 (0x95) and CMD8 (0x87) |
+| `examples/crc_sniff.pem` + `examples/crc_ack.pem` | Two chained engines: one sniffs CRC-8 frames off a wire and passes them on with a good / bad verdict, the other shows good bytes and flags bad frames | good, corrupted and good frames in RTL and gate-level sim |
 | `examples/i2c_ctrl.pem` | I2C controller: START / repeated START / STOP, ACK and NACK, clock stretching, one command word per byte | simulated I2C register target (`tools/busmodels.py`) |
 
 ## Quick start

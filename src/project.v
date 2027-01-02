@@ -95,6 +95,7 @@ module tt_um_satoe8_pem #(
   wire [15:0] r_crcpoly  [0:NUM_SM-1];
   wire [15:0] r_crcctrl  [0:NUM_SM-1];
   wire [15:0] sm_crc     [0:NUM_SM-1];
+  wire [3:0]  r_chainctl [0:NUM_SM-1];
   reg  [NUM_SM-1:0] sm_restart;
 
   // engine wires
@@ -110,6 +111,8 @@ module tt_um_satoe8_pem #(
   wire [15:0] tx_head [0:NUM_SM-1];
   wire [15:0] rx_head [0:NUM_SM-1];
   wire [15:0] rx_din  [0:NUM_SM-1];
+  // engine chaining: engine g talks to engine (g+1) mod NUM_SM (a ring)
+  wire [NUM_SM-1:0] sm_trig, sm_trig_pend, chain_data;
 
   // register address decode: 0x00-0x0F global, 0x10*(n+1) + k per engine
   wire [3:0] wr_sm  = h_wr_addr[7:4] - 4'd1;
@@ -123,7 +126,12 @@ module tt_um_satoe8_pem #(
       wire wr_this = reg_wr && !wr_glb && (wr_sm == g);
       wire rd_this = !h_rd_imem && !rd_glb && (rd_sm == g);
 
+      // neighbours in the chaining ring
+      localparam integer UP = (g + NUM_SM - 1) % NUM_SM;   // feeds this engine
+      localparam integer DN = (g + 1) % NUM_SM;            // this engine feeds
+
       reg [15:0] clkdiv, execctrl, shiftctl, pinctrl0, pinctrl1, crcpoly, crcctrl;
+      reg [3:0]  chainctl;
       always @(posedge clk) begin
         if (!rstn) begin
           clkdiv   <= 16'd1;
@@ -133,6 +141,7 @@ module tt_um_satoe8_pem #(
           pinctrl1 <= 16'd0;
           crcpoly  <= 16'd0;
           crcctrl  <= 16'd0;
+          chainctl <= 4'd0;
         end else if (wr_this) begin
           case (h_wr_addr[3:0])
             4'h2: clkdiv   <= h_wr_data;
@@ -142,6 +151,7 @@ module tt_um_satoe8_pem #(
             4'h6: pinctrl1 <= h_wr_data;
             4'h8: crcpoly  <= h_wr_data;
             4'h9: crcctrl  <= h_wr_data;
+            4'hB: chainctl <= h_wr_data[3:0];
             default: ;
           endcase
         end
@@ -153,15 +163,25 @@ module tt_um_satoe8_pem #(
       assign r_pinctrl1[g] = pinctrl1;
       assign r_crcpoly[g]  = crcpoly;
       assign r_crcctrl[g]  = crcctrl;
+      assign r_chainctl[g] = chainctl;
+      assign chain_data[g] = chainctl[0];
+
+      // TX FIFO: fed by the host, or by the previous engine's pushes when that
+      // engine has CHAIN_DATA set (host writes to this TX FIFO are then ignored)
+      wire        host_tx_wr = wr_this && h_wr_addr[3:0] == 4'h0;
+      wire        tx_push_in = chain_data[UP] ? rx_push[UP] : host_tx_wr;
+      wire [15:0] tx_din_in  = chain_data[UP] ? rx_din[UP]  : h_wr_data;
+      // this engine's pushes go to its own RX FIFO, or to the next TX FIFO
+      wire        push_full  = chain_data[g] ? tx_full[DN] : rx_full[g];
 
       pem_fifo txf (
           .clk(clk), .rst_n(rstn), .flush(sm_restart[g]),
-          .push(wr_this && h_wr_addr[3:0] == 4'h0), .din(h_wr_data),
+          .push(tx_push_in), .din(tx_din_in),
           .pop(tx_pop[g]), .dout(tx_head[g]), .full(tx_full[g]), .empty(tx_empty[g])
       );
       pem_fifo rxf (
           .clk(clk), .rst_n(rstn), .flush(sm_restart[g]),
-          .push(rx_push[g]), .din(rx_din[g]),
+          .push(rx_push[g] && !chain_data[g]), .din(rx_din[g]),
           .pop(h_rd_ack && rd_this && h_rd_addr[3:0] == 4'h1), .dout(rx_head[g]),
           .full(rx_full[g]), .empty(rx_empty[g])
       );
@@ -180,13 +200,15 @@ module tt_um_satoe8_pem #(
           .clkdiv(r_clkdiv[g]), .execctrl(r_execctrl[g]), .shiftctrl(r_shiftctl[g]),
           .pinctrl0(r_pinctrl0[g]), .pinctrl1(r_pinctrl1[g]),
           .crcpoly(r_crcpoly[g]), .crcctrl(r_crcctrl[g]), .crc(sm_crc[g]),
+          .chainctrl(r_chainctl[g]),
           .pc(sm_pc[g]), .pc_oh(sm_pc_oh[g]), .instr(instr),
           .pins_in(pins_in),
           .pin_out_mask(sm_out_mask[g]), .pin_out_val(sm_out_val[g]),
           .pin_oe_mask(sm_oe_mask[g]), .pin_oe_val(sm_oe_val[g]),
           .tx_empty(tx_empty[g]), .tx_data(tx_head[g]), .tx_pop(tx_pop[g]),
-          .rx_full(rx_full[g]), .rx_push(rx_push[g]), .rx_data(rx_din[g]),
-          .irq_flags(irq_flags), .irq_set(sm_irq_set[g]), .irq_clr(sm_irq_clr[g])
+          .rx_full(push_full), .rx_push(rx_push[g]), .rx_data(rx_din[g]),
+          .irq_flags(irq_flags), .irq_set(sm_irq_set[g]), .irq_clr(sm_irq_clr[g]),
+          .trig_in(sm_trig[UP]), .trig_out(sm_trig[g]), .trig_pend(sm_trig_pend[g])
       );
     end
   endgenerate
@@ -272,6 +294,7 @@ module tt_um_satoe8_pem #(
             4'h8: h_rd_data = r_crcpoly[i];
             4'h9: h_rd_data = r_crcctrl[i];
             4'hA: h_rd_data = sm_crc[i];
+            4'hB: h_rd_data = {7'd0, sm_trig_pend[i], 4'd0, r_chainctl[i]};
             default: ;
           endcase
         end

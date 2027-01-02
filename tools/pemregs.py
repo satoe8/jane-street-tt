@@ -10,7 +10,10 @@ REG_OPENDRAIN, REG_PINS_IN, REG_PIN_OUT, REG_PIN_OE = 0x04, 0x05, 0x06, 0x07
 
 SM_TXFIFO, SM_RXFIFO, SM_CLKDIV, SM_EXECCTRL = 0x0, 0x1, 0x2, 0x3
 SM_SHIFTCTRL, SM_PINCTRL0, SM_PINCTRL1, SM_PC = 0x4, 0x5, 0x6, 0x7
-SM_CRCPOLY, SM_CRCCTRL, SM_CRC = 0x8, 0x9, 0xA
+SM_CRCPOLY, SM_CRCCTRL, SM_CRC, SM_CHAINCTRL = 0x8, 0x9, 0xA, 0xB
+
+# CHAINCTRL trigger conditions for IRQ NEXT
+TRIG_ALWAYS, TRIG_IF_CRC_BAD, TRIG_IF_CRC_OK = 0, 1, 2
 
 PEM_ID = 0xE301
 
@@ -41,6 +44,13 @@ def pinctrl1(in_base=0, side_base=0, side_count=0, side_pindirs=False, jmp_pin=0
 
 def crcctrl(width=16, feed_out=False, feed_in=False):
     return (width & 31) | (int(feed_out) << 5) | (int(feed_in) << 6)
+
+
+def chainctrl(data=False, trig_on_timeout=False, trig_cond=TRIG_ALWAYS):
+    """CHAINCTRL: data = this engine's pushes go to the next engine's TX FIFO;
+    trig_on_timeout = a timed WAIT that gives up triggers the next engine;
+    trig_cond = when IRQ NEXT fires (always, only if CRC != 0, only if CRC == 0)."""
+    return int(data) | (int(trig_on_timeout) << 1) | ((trig_cond & 3) << 2)
 
 
 def i2c_cmd(byte, start=False, stop=False, ack_out=1):

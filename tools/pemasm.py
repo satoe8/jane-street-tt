@@ -152,11 +152,20 @@ def assemble(text):
         elif mnem == "wait":
             op = OP["wait"]
             toks = " ".join(args).replace(",", " ").split()
-            pol, src, idx = _num(toks[0], line_no), toks[1], _num(toks[2], line_no)
-            timed = len(toks) > 3 and toks[3] == "timeout"
-            if src not in WAIT_SRC:
-                raise AsmError(f"line {line_no}: bad wait source '{src}'")
-            if timed:
+            if len(toks) >= 2 and toks[1] == "trig":
+                # wait for the chain trigger from the previous engine
+                pol = _num(toks[0], line_no)
+                timed = len(toks) > 2 and toks[2] == "timeout"
+                arg8 = (pol << 7) | ((3 << 5) | 16 if timed else (2 << 5)) | 8
+                toks = None
+            else:
+                pol, src, idx = _num(toks[0], line_no), toks[1], _num(toks[2], line_no)
+                timed = len(toks) > 3 and toks[3] == "timeout"
+                if src not in WAIT_SRC:
+                    raise AsmError(f"line {line_no}: bad wait source '{src}'")
+            if toks is None:
+                pass
+            elif timed:
                 if src not in ("pin", "irq"):
                     raise AsmError(f"line {line_no}: 'timeout' works with pin or irq")
                 arg8 = (pol << 7) | (3 << 5) | (16 if src == "irq" else 0) | (idx & 15)
@@ -191,9 +200,12 @@ def assemble(text):
         elif mnem == "irq":
             op = OP["irq"]
             toks = " ".join(args).split()
-            mode = toks[0] if len(toks) == 2 else "set"
-            idx = _num(toks[-1], line_no)
-            arg8 = ((mode == "clear") << 6) | ((mode == "wait") << 5) | (idx & 7)
+            if toks == ["next"]:
+                arg8 = 0x10                 # trigger the next engine (see CHAINCTRL)
+            else:
+                mode = toks[0] if len(toks) == 2 else "set"
+                idx = _num(toks[-1], line_no)
+                arg8 = ((mode == "clear") << 6) | ((mode == "wait") << 5) | (idx & 7)
         elif mnem == "set":
             op = OP["set"]
             if args[0] not in SET_DST:
