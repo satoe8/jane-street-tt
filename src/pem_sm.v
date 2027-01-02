@@ -27,8 +27,10 @@ module pem_sm (
     input  wire [15:0] crcpoly,
     input  wire [15:0] crcctrl,
 
-    // instruction fetch
+    // instruction fetch: pc, plus the same value as a one-hot select so the
+    // fetch is one AND-OR level deep instead of a 5-level mux tree on pc
     output reg  [4:0]  pc,
+    output reg  [31:0] pc_oh,
     output reg  [15:0] crc,
     input  wire [15:0] instr,
 
@@ -376,6 +378,7 @@ module pem_sm (
   always @(posedge clk) begin
     if (!rst_n || restart) begin
       pc        <= entry_pc;
+      pc_oh     <= 32'd1 << entry_pc;
       x         <= 16'd0;
       y         <= 16'd0;
       osr       <= 16'd0;
@@ -389,6 +392,7 @@ module pem_sm (
     end else if (enable) begin
       div_cnt   <= tick ? 16'd0 : div_cnt + 16'd1;
       pc        <= n_pc;
+      pc_oh     <= 32'd1 << n_pc;
       x         <= n_x;
       y         <= n_y;
       osr       <= n_osr;

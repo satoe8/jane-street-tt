@@ -33,6 +33,23 @@ Reproduce a random run: `cd test && make TESTCASE=test_random_programs RANDOM_SE
   path from roughly 80 to 204 levels, too deep for 60 MHz. Feeding one bit per
   instruction (what a serial line needs) brought it back to 14.2K cells and 81
   levels. The model and docs changed with it, and the random test re-checked it.
+- **One-hot instruction fetch.** The worst post-route path at the slow corner
+  started at the program counter: each PC bit steered 256 mux selects through
+  chains of weak fanout buffers (about 1 ns slew per stage) before the
+  instruction even reached decode. Each engine now keeps a one-hot copy of its
+  PC, and the fetch is a single AND-OR level (`instr = OR(imem[k] & pc_oh[k])`).
+  Behaviour is unchanged cycle for cycle; the random test checks every clock
+  that `pc_oh == 1 << pc` and that the fetched word is the model's `imem[pc]`.
+  Yosys mapping to IHP cells gave 6% fewer gates.
+- **Clock target is 40 MHz for now.** The demo board divides 120 MHz by an
+  integer, so 60 MHz or 40 MHz. Worst-case (slow corner) results after routing:
+  53 MHz at a 20 ns target before the reset fix, 47 MHz at a 16.7 ns target,
+  and 49.4 MHz with the one-hot fetch. LibreLane's post-CTS resizer reported no
+  setup violations even with a 3 ns extra margin, because its placement-based
+  wire estimates were far shorter than the routed wires; that margin also left
+  hold violations at the fast corner. Listing all corners in `PNR_CORNERS`
+  stops this LibreLane version with STA-0103. So the design targets 40 MHz
+  (25 ns), which it meets with room to spare, and 60 MHz stays an open item.
 
 ## Coverage
 

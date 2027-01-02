@@ -170,6 +170,11 @@ async def test_random_programs(dut):
             await ReadOnly()
             got = rtl_state(top)
             exp = chip.sm[0].state()
+            # the one-hot fetch select must always match the program counter,
+            # and the fetched word must be the one at pc
+            sm = top.g_sm[0].sm
+            assert int(sm.pc_oh.value) == 1 << got["pc"], f"trial {trial} cycle {cyc}: pc_oh out of step"
+            assert int(sm.instr.value) == chip.imem[got["pc"]], f"trial {trial} cycle {cyc}: wrong word fetched"
             got.update(irq=int(top.irq_flags.value), pin_out=int(top.pin_out.value),
                        pin_oe=int(top.pin_oe.value),
                        uio_out=int(dut.uio_out.value), uio_oe=int(dut.uio_oe.value),

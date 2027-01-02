@@ -99,6 +99,7 @@ module tt_um_satoe8_pem #(
 
   // engine wires
   wire [4:0]  sm_pc        [0:NUM_SM-1];
+  wire [31:0] sm_pc_oh     [0:NUM_SM-1];
   wire [15:0] sm_out_mask  [0:NUM_SM-1];
   wire [15:0] sm_out_val   [0:NUM_SM-1];
   wire [15:0] sm_oe_mask   [0:NUM_SM-1];
@@ -165,12 +166,21 @@ module tt_um_satoe8_pem #(
           .full(rx_full[g]), .empty(rx_empty[g])
       );
 
+      // fetch: OR of the words whose one-hot select bit is set (exactly one)
+      reg [15:0] instr;
+      integer w;
+      always @(*) begin
+        instr = 16'd0;
+        for (w = 0; w < 32; w = w + 1)
+          instr = instr | (imem[w] & {16{sm_pc_oh[g][w]}});
+      end
+
       pem_sm sm (
           .clk(clk), .rst_n(rstn), .enable(sm_enable[g]), .restart(sm_restart[g]),
           .clkdiv(r_clkdiv[g]), .execctrl(r_execctrl[g]), .shiftctrl(r_shiftctl[g]),
           .pinctrl0(r_pinctrl0[g]), .pinctrl1(r_pinctrl1[g]),
           .crcpoly(r_crcpoly[g]), .crcctrl(r_crcctrl[g]), .crc(sm_crc[g]),
-          .pc(sm_pc[g]), .instr(imem[sm_pc[g]]),
+          .pc(sm_pc[g]), .pc_oh(sm_pc_oh[g]), .instr(instr),
           .pins_in(pins_in),
           .pin_out_mask(sm_out_mask[g]), .pin_out_val(sm_out_val[g]),
           .pin_oe_mask(sm_oe_mask[g]), .pin_oe_val(sm_oe_val[g]),
